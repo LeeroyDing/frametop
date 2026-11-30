@@ -60,10 +60,13 @@ docker load -i Frametop/frametop-image.tar            # localhost/frametop:0.3.0
 
 # Mac, per commit: build, and run the test gate in the same image
 scripts/fast-install prebuild HEAD --image=localhost/frametop:0.3.0-exp.33   # -> build/prebuilt-<commit>
-FT_ENGINE=docker FT_IMAGE=localhost/frametop:0.3.0-exp.33 ./ft dev test
+# (ft dev test, but with TMPDIR=/tmp: Docker Desktop's file sharing can't hold the Unix sockets
+# testbench's tests would otherwise make under the mounted build/ folder)
+docker run --rm -v "$PWD":/src/frametop -w /src/frametop --sysctl net.unix.max_dgram_qlen=512 \
+  -e TMPDIR=/tmp localhost/frametop:0.3.0-exp.33 just test
 
 # Frame: push the commit, copy the folder whole, then install that commit without building
-rsync -a build/prebuilt-<commit>/ frame:.cache/frametop-prebuilt/
+rsync -a --delete build/prebuilt-<commit>/ frame:.cache/frametop-prebuilt/
 ssh frame 'cd ~/dev/frametop && git fetch origin && git checkout -B personal origin/personal && scripts/fast-install --prebuilt=$HOME/.cache/frametop-prebuilt --no-restart'
 ```
 
