@@ -1,0 +1,65 @@
+# Personal fork: view-only Macs, slow-hands alert, and small fixes
+
+The `personal` branch is based on upstream `experimental` tag `v0.3.0-exp.33` (`e1e6a5e0`). Upstream remains [Frametop/frametop](https://github.com/Frametop/frametop); this fork is [LeeroyDing/frametop, branch `personal`](https://github.com/LeeroyDing/frametop/tree/personal).
+
+Features this fork used to carry that upstream now maintains (dropped from the fork diff):
+
+- Visible recenter countdown, geometry-only reset, and controls guide ([PR #67](https://github.com/Frametop/frametop/pull/67))
+- KWin 6.6 nested output scaling and layout-scale preservation ([PR #86](https://github.com/Frametop/frametop/pull/86))
+- Apple High Performance Screen Sharing backend (`ft-appless`, `ft-apple-vdisplay.swift`, `kb_layout`, `keymap`, 32:9 ultra-wide, H.264 bottom-row crop, and sleep/wake auto-reconnect; [PR #109](https://github.com/Frametop/frametop/pull/109))
+- Per-route `direct`/`network` stream settings and automatic direct switchover, including the Remote Displays UI ([PR #112](https://github.com/Frametop/frametop/pull/112))
+- Local hand profile with confirmed-click pinch learning and second-wearer guard ([PR #113](https://github.com/Frametop/frametop/pull/113)). Upstream made it opt-in: set `HANDS_PROFILE=1` in `~/.config/frametop.conf` to keep using it.
+- 4096-bit RFC 5054 prime in Apple SRP sign-in ([PR #114](https://github.com/Frametop/frametop/pull/114))
+- Stopping `camd` and `hands` around the `XRService` restart in `handsrate.py` ([PR #115](https://github.com/Frametop/frametop/pull/115))
+
+## Carried fork features
+
+### `view_only` for Apple Screen Sharing displays
+
+A host or display entry can set `view_only`. While it is on, `ft-appless` keeps streaming but sends no pointer, button, scroll, key, or blur input to the Mac, so VR hand rays don't move its cursor:
+
+```sh
+layout/ft-layout remote host my-mac view_only=on            # every display of the host
+layout/ft-layout remote set my-display view_only=off        # this display overrides the host
+layout/ft-layout remote set my-display view_only=none       # inherit again
+layout/ft-layout remote list                                # shows "view-only"
+```
+
+- `stream/route_settings.h`: `KeyboardSettingsOf` merges `kb_layout`, `keymap`, and `view_only` from the host entry, then the display entry.
+- `stream/ft-appless.cpp`: `LoadInputSettings` applies them at start and reloads them within 2 seconds of a layout change; turning `view_only` on releases held keys and buttons first. `--view-only` forces it on from the command line.
+- `layout/ft_layout.py` and `layout/ft_remotekeys.py`: `view_only=on|off|none` on `remote host` and `remote set`, and `view-only` in `remote list`.
+- Offline tests: `stream/test/route-settings-test.cpp` (`scripts/test-route-settings.sh`) and `layout/tests/test_remote_apple.py`.
+
+### Slow-hands alert and head-following notice
+
+`hands/ft-camwatch` watches XRService's log for the post-suspend upper-camera re-sync loop (`Sync done fully for cam`, threshold `CAMWATCH_SYNC_PER_MIN=100`), posts a desktop notification with a **Restart SteamVR** button (which restarts SteamVR and relaunches the desktop), and shows an 8-second head-following notice (`layout/countdown/build/ft-reset-timer --notice ...`, `CAMWATCH_BANNER_S=8`). It waits while Frametop is paused for a VR game. See [rendered-hands.md](../hands/rendered-hands.md#the-re-sync-loop) and [layout/countdown/README.md](../layout/countdown/README.md#notices).
+
+Install or refresh the user unit after changing releases:
+
+```sh
+R=~/.local/share/frametop/releases/current
+sed "s|@REPO@|$(readlink -f "$R")|g" "$R/hands/frametop-camwatch.service" > ~/.config/systemd/user/frametop-camwatch.service
+systemctl --user daemon-reload && systemctl --user enable --now frametop-camwatch.service
+$R/hands/ft-camwatch --notify-test
+```
+
+### Small reliability fixes
+
+- **Cached tool root (`screens/vr.cpp`):** `ft-screens` resolves its repo root once in `ft_vr_init` instead of calling `realpath("/proc/self/exe")` on every `ft-layout` launch, so `scripts/fast-install --no-restart` does not break reset/scale commands.
+- **Late remote room anchor (`layout/ft_layout.py`):** `remote_anchor()` derives the room anchor from Screen 1 first when desktop screens are active and unpinned, falling back to live head pose or `stored_anchor()`, so late remote connections land in their saved layout slots even when looking sideways.
+
+## Verify changes
+
+Run offline checks inside the release container (`just test`) or selectively:
+
+```sh
+./scripts/test-route-settings.sh
+python3 -m unittest discover -s layout/tests -v
+python3 -m unittest discover -s layout/countdown/tests -v
+python3 -m unittest hands/tests/test_camwatch.py -v
+git diff --check
+```
+
+## Keep the fork up to date
+
+Preserve the previous `personal` tip as a backup branch before rebasing onto a newer upstream release. Retire local commits whenever upstream adopts equivalent behavior, rerun the container tests, install the new upstream release, apply `personal` with `scripts/fast-install`, and rewrite `frametop-camwatch.service` to the new release folder.
