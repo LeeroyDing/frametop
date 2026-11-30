@@ -16,6 +16,8 @@ Features this fork used to carry that upstream now maintains (dropped from the f
 
 ### `view_only` for Apple Screen Sharing displays
 
+Fork-only: left out of upstream PR #112 on purpose.
+
 A host or display entry can set `view_only`. While it is on, `ft-appless` keeps streaming but sends no pointer, button, scroll, key, or blur input to the Mac, so VR hand rays don't move its cursor:
 
 ```sh
@@ -32,6 +34,8 @@ layout/ft-layout remote list                                # shows "view-only"
 
 ### Slow-hands alert and head-following notice
 
+Proposed upstream as [PR #118](https://github.com/Frametop/frametop/pull/118).
+
 `hands/ft-camwatch` watches XRService's log for the post-suspend upper-camera re-sync loop (`Sync done fully for cam`, threshold `CAMWATCH_SYNC_PER_MIN=100`), posts a desktop notification with a **Restart SteamVR** button (which restarts SteamVR and relaunches the desktop), and shows an 8-second head-following notice (`layout/countdown/build/ft-reset-timer --notice ...`, `CAMWATCH_BANNER_S=8`). It waits while Frametop is paused for a VR game. See [rendered-hands.md](../hands/rendered-hands.md#the-re-sync-loop) and [layout/countdown/README.md](../layout/countdown/README.md#notices).
 
 Install or refresh the user unit after changing releases:
@@ -45,10 +49,12 @@ $R/hands/ft-camwatch --notify-test
 
 ### Small reliability fixes
 
-- **Cached tool root (`screens/vr.cpp`):** `ft-screens` resolves its repo root once in `ft_vr_init` instead of calling `realpath("/proc/self/exe")` on every `ft-layout` launch, so `scripts/fast-install --no-restart` does not break reset/scale commands.
-- **Late remote room anchor (`layout/ft_layout.py`):** `remote_anchor()` derives the room anchor from Screen 1 first when desktop screens are active and unpinned, falling back to live head pose or `stored_anchor()`, so late remote connections land in their saved layout slots even when looking sideways.
+- **Cached tool root (`screens/vr.cpp`):** `ft-screens` resolves its repo root once in `ft_vr_init` instead of calling `realpath("/proc/self/exe")` on every `ft-layout` launch, so `scripts/fast-install --no-restart` does not break reset/scale commands. Proposed upstream as [PR #119](https://github.com/Frametop/frametop/pull/119).
+- **Late remote displays go where the screens were arranged from (`layout/ft_layout.py`, `layout/ft_remoteaway.py`):** `arranged_anchor()` places a remote display that starts after the screens were arranged (`remote add`, `remote connect`, a PC back from `remote away`) from `ft_arrangedfrom.asked()`, the frame a save counts in, so it lands in its slot whichever way you look as it connects. With nothing arranged it falls back to `remote_anchor()`. Proposed upstream as [PR #120](https://github.com/Frametop/frametop/pull/120); until 30 November 2026 the fork worked the anchor out from Screen 1's pose instead.
 
 ### Build on a Mac: `fast-install prebuild` and `--prebuilt`
+
+Proposed upstream as [PR #121](https://github.com/Frametop/frametop/pull/121).
 
 An Apple Silicon Mac is arm64 like the Frame, so the release's own image runs natively in Docker or Podman there, with no emulation and no cross-compiler. `scripts/fast-install prebuild` builds the components a commit changes since the image's commit, inside that image. It mounts the stage at the Frame's own path (`/home/steamos/.cache/frametop-fast/src`), so the build paths inside the programs match the Frame's. It writes the programs and a `manifest.json` (the release commit, each component's fast-install inputs hash, and each file's SHA-256). On the Frame, `fast-install --prebuilt=DIR` installs those programs instead of building. It refuses unless the release commit matches, every component it needs was built from the same sources, and every file is unchanged.
 
