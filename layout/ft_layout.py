@@ -133,7 +133,7 @@ Usage (on the Frame host; Frametop Settings calls it too):
   ft-layout remote set ID size=WxH|fps=F|bitrate=KBPS|label=TEXT|app=APP|metres=M|
                           mode=WxH@MHZ|own|scale=0.5..4|own|direct.size=WxH|direct.fps=F|
                           direct.bitrate=KBPS|network.size=WxH|network.fps=F|network.bitrate=KBPS|
-                          kb_layout=...|keymap=... ...
+                          kb_layout=...|keymap=...|view_only=on|off|none ...
                                      mode: the resolution and refresh (mHz) its monitor is put in,
                                      on a host with monitors=on; scale: its monitor's scale there;
                                      direct.* / network.*: per-route stream settings (empty resets)
@@ -1487,6 +1487,8 @@ def remote_command(args):
                 state += f" kb {kb}"
             if km:
                 state += " keymap " + ",".join(f"{src}:{dst}" for src, dst in km.items())
+            if ft_remotekeys.effective_view_only(host, d):
+                state += " view-only"
             routes = "".join(f", {r} {stream_settings(fps, kbps, size)}"
                              for r, (size, fps, kbps) in ft_routes.settings(d).items())
             print(f"{n} {d['id']} {host.get('name')} {display_target(host, d)} {d['app']} {w}x{h}"
@@ -1524,11 +1526,12 @@ def remote_command(args):
                 monitors = host["monitors"] = v == "on"  # its monitors follow its display panels (ft_hostmonitors)
                 host.pop("monitors_release", None)
             elif ft_remotekeys.apply_keyboard_kv(host, k, v):
-                pass  # ft-appless reloads kb_layout and keymap within 2 s
+                pass  # ft-appless reloads kb_layout, keymap, and view_only within 2 s
             else:
                 raise RuntimeError(f"remote host: {kv!r}? (route=auto|network|dongle direct=ADDRESS[,ADDRESS]|none "
                                    "mic=on|off input=on|off|keyboard|mouse clipboard=on|off windows=PORT|off monitors=on|off "
-                                   "kb_layout=qwerty|dvorak|dvorak-qwerty-cmd|colemak|none keymap=FROM:TO[,...]|none)")
+                                   "kb_layout=qwerty|dvorak|dvorak-qwerty-cmd|colemak|none keymap=FROM:TO[,...]|none "
+                                   "view_only=on|off|none)")
         save_layout(layout)
         if monitors is not None:
             import ft_hostmonitors   # (its own module: a PC's monitors)
@@ -1789,12 +1792,13 @@ def remote_command(args):
                 # (a size there is the stream's through that route alone: the panel stays as wide as it is)
                 ft_routes.keep(d, route, key, ft_routes.parsed(key, v)[1])
                 rerouted = True
-            elif ft_remotekeys.apply_keyboard_kv(d, k, v):
-                pass  # ft-appless reloads kb_layout and keymap within 2 s
+            elif ft_remotekeys.apply_keyboard_kv(d, k, v, inherit_view_only=True):
+                pass  # ft-appless reloads kb_layout, keymap, and view_only within 2 s
             else:
                 raise RuntimeError(f"remote set: {kv!r}? (size=WxH fps=F bitrate=KBPS label=TEXT app=APP metres=M "
                                    f"mode=WxH@MHZ|own scale=0.5..4|own {ft_routes.USAGE} "
-                                   "kb_layout=qwerty|dvorak|dvorak-qwerty-cmd|colemak|none keymap=FROM:TO[,...]|none)")
+                                   "kb_layout=qwerty|dvorak|dvorak-qwerty-cmd|colemak|none keymap=FROM:TO[,...]|none "
+                                   "view_only=on|off|none)")
         save_layout(layout)
         keys = {kv.partition("=")[0] for kv in args[2:]}
         if keys & {"size", "mode", "scale", "app"}:
