@@ -1,4 +1,4 @@
-# Personal fork: view-only Macs, slow-hands alert, and small fixes
+# Personal fork: view-only Macs, slow-hands alert, Mac builds, and small fixes
 
 The `personal` branch is based on upstream `experimental` tag `v0.3.0-exp.33` (`e1e6a5e0`). Upstream remains [Frametop/frametop](https://github.com/Frametop/frametop); this fork is [LeeroyDing/frametop, branch `personal`](https://github.com/LeeroyDing/frametop/tree/personal).
 
@@ -47,6 +47,27 @@ $R/hands/ft-camwatch --notify-test
 
 - **Cached tool root (`screens/vr.cpp`):** `ft-screens` resolves its repo root once in `ft_vr_init` instead of calling `realpath("/proc/self/exe")` on every `ft-layout` launch, so `scripts/fast-install --no-restart` does not break reset/scale commands.
 - **Late remote room anchor (`layout/ft_layout.py`):** `remote_anchor()` derives the room anchor from Screen 1 first when desktop screens are active and unpinned, falling back to live head pose or `stored_anchor()`, so late remote connections land in their saved layout slots even when looking sideways.
+
+### Build on a Mac: `fast-install prebuild` and `--prebuilt`
+
+An Apple Silicon Mac is arm64 like the Frame, so the release's own image runs natively in Docker or Podman there, with no emulation and no cross-compiler. `scripts/fast-install prebuild` builds the components a commit changes since the image's commit, inside that image. It mounts the stage at the Frame's own path (`/home/steamos/.cache/frametop-fast/src`), so the build paths inside the programs match the Frame's. It writes the programs and a `manifest.json` (the release commit, each component's fast-install inputs hash, and each file's SHA-256). On the Frame, `fast-install --prebuilt=DIR` installs those programs instead of building. It refuses unless the release commit matches, every component it needs was built from the same sources, and every file is unchanged.
+
+```sh
+# Mac, once per release: load the image from that release's Frametop.zip
+gh release download v0.3.0-exp.33 -R Frametop/frametop -p Frametop.zip -p SHA256SUMS
+shasum -a 256 -c --ignore-missing SHA256SUMS && unzip Frametop.zip Frametop/frametop-image.tar
+docker load -i Frametop/frametop-image.tar            # localhost/frametop:0.3.0-exp.33
+
+# Mac, per commit: build, and run the test gate in the same image
+scripts/fast-install prebuild HEAD --image=localhost/frametop:0.3.0-exp.33   # -> build/prebuilt-<commit>
+FT_ENGINE=docker FT_IMAGE=localhost/frametop:0.3.0-exp.33 ./ft dev test
+
+# Frame: push the commit, copy the folder whole, then install that commit without building
+rsync -a build/prebuilt-<commit>/ frame:.cache/frametop-prebuilt/
+ssh frame 'cd ~/dev/frametop && git fetch origin && git checkout -B personal origin/personal && scripts/fast-install --prebuilt=$HOME/.cache/frametop-prebuilt --no-restart'
+```
+
+The Mac keeps its stage and build caches in `~/.cache/frametop-prebuild/home` and its build logs beside that folder. A new release needs its own image, and the same commit needs prebuilding again against it.
 
 ## Verify changes
 
