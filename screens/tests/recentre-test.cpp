@@ -103,6 +103,65 @@ int main() {
         check("a main screen straight above: its front faces you", near(std::remainder(recentre::YawOf(Mul(s, above)) - recentre::YawOf(now), 2 * M_PI), 0) &&
               near(Mul(s, above).m[1][3], now.m[1][3] + 1.0));
     }
+    {   // lazy susan spun off-centre (leaning or after a standing reset): s.from turns with the
+        // panels so reset still puts their curvature centre back on the head, not the shifted spot
+        const M side = around(was, -85.5, 1.9), front = around(was, 0, 1.9);
+        const M shifted = Level<M>(was.m[0][3] + 0.26, was.m[1][3] - 0.06, was.m[2][3] - 0.14, 0.9);
+        const M t1 = recentre::TurnAbout<M>(85.5 * kDeg, shifted.m[0][3], shifted.m[2][3]);
+        const M side1 = Mul(t1, side), front1 = Mul(t1, front);
+        const recentre::Stood f1 = recentre::SpunFrom(t1, recentre::StoodAt(was), shifted, true);
+        // A second spin from another shifted head pose.
+        const M shifted2 = Level<M>(shifted.m[0][3] - 0.18, shifted.m[1][3] + 0.09, shifted.m[2][3] + 0.22, -0.3);
+        const M t2 = recentre::TurnAbout<M>(-101.6 * kDeg, shifted2.m[0][3], shifted2.m[2][3]);
+        const M side2 = Mul(t2, side1), front2 = Mul(t2, front1);
+        const recentre::Stood f2 = recentre::SpunFrom(t2, f1, shifted2, true);
+        Lead<M> l;
+        l.pose = side2, l.from = f2, l.planned = true, l.bearing = -85.5 * kDeg;
+        const M s = Step(l, now, {side2, front2});
+        check("lazy susan spun off-centre twice: reset restores exact 1.9 m cockpit around head",
+              same(Mul(s, side2), around(now, -85.5, 1.9), 1e-3) && same(Mul(s, front2), around(now, 0, 1.9), 1e-3));
+        // Confirm stamping StoodAt(shifted) instead would have baked in the off-centre offset.
+        Lead<M> stamped = l;
+        stamped.pose = side1, stamped.from = recentre::StoodAt(shifted);
+        const M bad = Step(stamped, now, {side1, front1});
+        check("stamping shifted head after spin would have corrupted reset",
+              !same(Mul(bad, side1), around(now, -85.5, 1.9), 1e-2));
+    }
+    {   // a hand-moved panel spun while leaning keeps the distance and height you put it at
+        const M mine = around(was, -40, 1.1, 0.25);
+        const M leaned = Level<M>(was.m[0][3] - 0.30, was.m[1][3] - 0.08, was.m[2][3] + 0.15, 0.1);
+        const M turn = recentre::TurnAbout<M>(55 * kDeg, leaned.m[0][3], leaned.m[2][3]);
+        const M spun = Mul(turn, mine);
+        Lead<M> l;
+        l.pose = spun, l.from = recentre::SpunFrom(turn, recentre::StoodAt(was), leaned, true);
+        l.planned = true, l.bearing = 0;
+        const M s = Step(l, now, {spun});
+        check("hand-moved panel spun while leaning keeps its distance and height on reset",
+              same(Mul(s, spun), around(now, 0, 1.1, 0.25), 1e-3));
+    }
+    {   // ShiftRoom mid-spin: shifting base pose, base origin and spin axis commutes with the turn
+        const M jump = Level<M>(2.5, 0.3, -1.7, 0.8);
+        const double cx = was.m[0][3] + 0.25, cz = was.m[2][3] - 0.15;
+        const M turnBefore = recentre::TurnAbout<M>(42 * kDeg, cx, cz);
+        const M axisAfter = Mul(jump, Translation<M>(cx, 0, cz));
+        const M turnAfter = recentre::TurnAbout<M>(42 * kDeg, axisAfter.m[0][3], axisAfter.m[2][3]);
+        const recentre::Stood lhs = recentre::Moved(jump, recentre::Moved(turnBefore, recentre::StoodAt(was)));
+        const recentre::Stood rhs = recentre::Moved(turnAfter, recentre::Moved(jump, recentre::StoodAt(was)));
+        check("room shift mid-spin keeps origin matching shifted turn",
+              near(lhs.at[0], rhs.at[0], 1e-3) && near(lhs.at[1], rhs.at[1], 1e-3) && near(lhs.at[2], rhs.at[2], 1e-3));
+    }
+    {   // unplaced or unknown-origin panels still adopt the head once spun
+        const M turn = recentre::TurnAbout<M>(30 * kDeg, now.m[0][3], now.m[2][3]);
+        const recentre::Stood unp = recentre::SpunFrom(turn, recentre::StoodAt(was, true), now, true);
+        check("unplaced panel spun adopts current head as placed origin",
+              unp.known && !unp.unplaced && near(unp.at[0], now.m[0][3]) && near(unp.at[1], now.m[1][3]) &&
+              near(unp.at[2], now.m[2][3]));
+        const recentre::Stood unk = recentre::SpunFrom(turn, recentre::Stood{}, now, true);
+        check("unknown-origin panel spun adopts current head",
+              unk.known && !unk.unplaced && near(unk.at[0], now.m[0][3]));
+        const recentre::Stood noHead = recentre::SpunFrom(turn, recentre::StoodAt(was, true), now, false);
+        check("unplaced panel spun with no head clears known", !noHead.known);
+    }
     std::printf(failed ? "%d failed\n" : "all passed\n", failed);
     return failed ? 1 : 0;
 }
