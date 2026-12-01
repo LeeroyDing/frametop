@@ -53,6 +53,27 @@ Stood Moved(const M &j, const Stood &s) {
     return out;
 }
 
+// A level turn of `a` radians to the left about the vertical axis through (cx, cz) (the lazy susan).
+template <class M>
+M TurnAbout(double a, double cx, double cz) {
+    const double c = std::cos(a), s = std::sin(a);
+    M r = posemath::Identity<M>();
+    r.m[0][0] = float(c), r.m[0][2] = float(s);
+    r.m[2][0] = float(-s), r.m[2][2] = float(c);
+    r.m[0][3] = float(cx - c * cx - s * cz);
+    r.m[2][3] = float(cz + s * cx - c * cz);
+    return r;
+}
+
+// Where you stood after the lazy susan turns a panel by `turn` about where you are now:
+// a placed panel carries its own origin with the turn (preserving its distance, height and
+// curvature centre when spun off-centre); one never placed yet takes `head` once spun.
+template <class M>
+Stood SpunFrom(const M &turn, const Stood &base, const M &head, bool hasHead) {
+    if (base.known && !base.unplaced) return Moved(turn, base);
+    return hasHead ? StoodAt(head) : Stood{};
+}
+
 // The panel the rest go by.
 template <class M>
 struct Lead {
