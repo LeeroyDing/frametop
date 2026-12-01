@@ -2968,27 +2968,24 @@ constexpr double kSpinSeconds = 0.3;  // how long a spin takes
 constexpr double kSpinAhead = 8;      // degrees: a panel this near straight ahead is the current one
 constexpr double kSpinFocus = 30;     // degrees: when a spin settles, the panel this near ahead gets typing
 
+struct SpinBase {
+    Mat pose;
+    recentre::Stood from;
+};
+
 struct Spin {
     bool on = false;
-    double cx = 0, cz = 0;    // the axis
-    double from = 0, to = 0;  // radians, turned from the poses in base (positive: to the left)
+    double cx = 0, cz = 0;         // the axis
+    double from = 0, to = 0;       // radians, turned from the poses in base (positive: to the left)
     Clock::time_point start;
-    std::map<int, Mat> base;  // index -> its pose before the spin
-    int front = -1;           // settled: this panel came to the front (ft_vr_poll reports it)
-    int target = -1;          // "spin to": this panel is the one coming to the front
-    uint64_t universe = 0;    // the one it started in: the panels it turns belong to it (universefix.h)
+    std::map<int, SpinBase> base;  // index -> its pose and origin before the spin
+    int front = -1;                // settled: this panel came to the front (ft_vr_poll reports it)
+    int target = -1;               // "spin to": this panel is the one coming to the front
+    uint64_t universe = 0;         // the one it started in: the panels it turns belong to it (universefix.h)
 } g_spin;
 
 // p turned a radians about the vertical axis through (cx, cz); positive turns it to the left.
-Mat Turned(const Mat &p, double a, double cx, double cz) {
-    const double c = std::cos(a), s = std::sin(a);
-    Mat r = Identity();
-    r.m[0][0] = float(c), r.m[0][2] = float(s);
-    r.m[2][0] = float(-s), r.m[2][2] = float(c);
-    r.m[0][3] = float(cx - c * cx - s * cz);
-    r.m[2][3] = float(cz + s * cx - c * cz);
-    return Mul(r, p);
-}
+Mat Turned(const Mat &p, double a, double cx, double cz) { return Mul(recentre::TurnAbout<Mat>(a, cx, cz), p); }
 
 bool Spinnable(const Screen &s) { return s.pinned == kNone && (!s.floating || s.floatOn) && s.drag == Drag::None; }
 
@@ -3002,25 +2999,29 @@ void UpdateSpin() {
     if (!g_spin.on) return;
     const double a = SpinNow();
     const bool done = Clock::now() - g_spin.start >= std::chrono::duration<double>(kSpinSeconds);
+    const Mat turn = recentre::TurnAbout<Mat>(a, g_spin.cx, g_spin.cz);
     for (auto it = g_spin.base.begin(); it != g_spin.base.end();) {
         auto s = g_screens.find(it->first);
         if (s == g_screens.end() || !Spinnable(s->second)) {
             it = g_spin.base.erase(it);  // grabbed, pinned, or gone: it stays where it is now
             continue;
         }
-        SetAbsolute(s->second, Turned(it->second, a, g_spin.cx, g_spin.cz), g_spin.universe);
+        SetAbsolute(s->second, Mul(turn, it->second.pose), g_spin.universe);
+        if (it->second.from.known && !it->second.from.unplaced)
+            s->second.from = recentre::Moved(turn, it->second.from);
         ++it;
     }
     if (done) {
-        for (const auto &[i, p] : g_spin.base)
-            PlacedFromHere(g_screens.at(i));   // (turned round where you are)
-        // The panel now nearest straight ahead (of where you face) gets typing and the active window.
         Mat head;
+        const bool hasHead = DevicePose(vr::k_unTrackedDeviceIndex_Hmd, &head);
+        for (const auto &[i, b] : g_spin.base)
+            g_screens.at(i).from = recentre::SpunFrom(turn, b.from, head, hasHead);
+        // The panel now nearest straight ahead (of where you face) gets typing and the active window.
         double nearest = kSpinFocus;
         if (g_spin.target >= 0 && g_spin.base.count(g_spin.target)) {
             g_spin.front = g_spin.target;  // what "spin to" asked for, wherever it settled
-        } else if (DevicePose(vr::k_unTrackedDeviceIndex_Hmd, &head)) {
-            for (const auto &[i, p] : g_spin.base) {
+        } else if (hasHead) {
+            for (const auto &[i, b] : g_spin.base) {
                 const auto it = g_screens.find(i);
                 Mat q;
                 if (it == g_screens.end() || !it->second.visible || !ScreenPose(it->second, &q)) continue;
@@ -3066,7 +3067,7 @@ void SpinCommand(const char *arg, char *reply, int size) {
         g_spin.base.clear();
         for (auto &[i, s] : g_screens) {
             Mat p;
-            if (Spinnable(s) && ScreenPose(s, &p)) g_spin.base[i] = p;
+            if (Spinnable(s) && ScreenPose(s, &p)) g_spin.base[i] = {p, s.from};
         }
         g_spin.cx = head.m[0][3], g_spin.cz = head.m[2][3];
         g_spin.from = g_spin.to = 0;
@@ -3092,16 +3093,16 @@ void SpinCommand(const char *arg, char *reply, int size) {
             if (!g_spin.on) g_spin.base.clear();
             return (void)std::snprintf(reply, size, "error panel %d has no pose", target + 1);
         }
-        turn = bearing(it->second);  // already within +-180: the short way round
+        turn = bearing(it->second.pose);  // already within +-180: the short way round
         g_spin.target = target;
     } else if (next || !std::strcmp(arg, "prev")) {
         // The nearest visible panel past straight ahead comes to the front.
         double best = 0;
         bool found = false;
-        for (const auto &[i, p] : g_spin.base) {
+        for (const auto &[i, b] : g_spin.base) {
             const auto s = g_screens.find(i);
             if (s == g_screens.end() || !s->second.visible) continue;
-            double a = bearing(p);
+            double a = bearing(b.pose);
             if (!next) a = -a;
             if (a <= kSpinAhead) a += 360;
             if (!found || a < best) best = a, found = true;
@@ -6776,7 +6777,10 @@ void ShiftRoom(const roomshift::Shift &by, char *reply, int size) {
         const auto m = g_grabMoves.find(i);
         if (m != g_grabMoves.end()) m->second.from = Mul(j, m->second.from), m->second.to = Mul(j, m->second.to), m->second.lastSet = Mul(j, m->second.lastSet);
         const auto b = g_spin.base.find(i);
-        if (b != g_spin.base.end()) b->second = Mul(j, b->second);
+        if (b != g_spin.base.end()) {
+            b->second.pose = Mul(j, b->second.pose);
+            b->second.from = recentre::Moved(j, b->second.from);
+        }
         if (i == g_front.panel) g_front.to = Mul(j, g_front.to);
         SetAbsolute(s, Mul(j, s.pose), s.universe);
         s.from = recentre::Moved(j, s.from);
