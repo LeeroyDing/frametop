@@ -2,7 +2,7 @@
 
 The `personal` branch is based on upstream `experimental` tag `v0.3.0-exp.34` (`6f85bb69`). Upstream remains [Frametop/frametop](https://github.com/Frametop/frametop); this fork is [LeeroyDing/frametop, branch `personal`](https://github.com/LeeroyDing/frametop/tree/personal).
 
-No fork-only features remain (`view_only` for `ft-appless` was dropped on 1 December 2026). Every code patch carried here is an open upstream PR (#118 to #121).
+No fork-only features remain (`view_only` for `ft-appless` was dropped on 1 December 2026). Every code patch carried here is either an open upstream PR (#118 to #121) or a small reliability fix ready for upstream.
 
 Features this fork used to carry that upstream now maintains (dropped from the fork diff):
 
@@ -35,6 +35,7 @@ $R/hands/ft-camwatch --notify-test
 
 - **Cached tool root (`screens/vr.cpp`):** `ft-screens` resolves its repo root once in `ft_vr_init` instead of calling `realpath("/proc/self/exe")` on every `ft-layout` launch, so `scripts/fast-install --no-restart` does not break reset/scale commands. Proposed upstream as [PR #119](https://github.com/Frametop/frametop/pull/119).
 - **Late remote displays go where the screens were arranged from (`layout/ft_layout.py`, `layout/ft_remoteaway.py`):** `arranged_anchor()` places a remote display that starts after the screens were arranged (`remote add`, `remote connect`, a PC back from `remote away`) from `ft_arrangedfrom.asked()`, the frame a save counts in, so it lands in its slot whichever way you look as it connects. With nothing arranged it falls back to `remote_anchor()`. Proposed upstream as [PR #120](https://github.com/Frametop/frametop/pull/120); until 30 November 2026 the fork worked the anchor out from Screen 1's pose instead.
+- **Lazy Susan carries panel origins (`screens/recentre.h`, `screens/vr.cpp`):** `UpdateSpin()` rotates each placed panel's `s.from` with `recentre::TurnAbout` / `SpunFrom` instead of calling `PlacedFromHere()` at spin completion, so spinning while leaning or after a standing reset does not bake an off-centre offset and skew into subsequent `Reset Layout` recentres.
 
 ### Build on a Mac: `fast-install prebuild` and `--prebuilt`
 
