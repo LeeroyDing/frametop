@@ -3,6 +3,9 @@
 #include "../backends/mediapipe/hand_fusion.h"
 #include "../backends/umetrack/ume_geometry.h"
 #include "../bridge.h"
+#include "../output/controller_handover.h"
+#include "../output/packet.h"
+#include "../vr_games.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -271,6 +274,43 @@ void test_ume_procrustes() {
     for (int i = 0; i < 7; ++i) assert(distance(fit.apply(src[i]), dst[i]) < 1e-4f);
 }
 
+void test_vr_games_gating_and_wire() {
+    using namespace fht::vrgames;
+    const VrGamesDecision off{false, false, false, false};
+    // Disabled -> always dormant regardless of scene or PC beacon
+    assert(decide_gate(false, VrScene::None, false, true) == off);
+    assert(decide_gate(false, VrScene::Game, false, true) == off);
+    assert(decide_gate(false, VrScene::Link, false, true) == off);
+    // Desktop / no scene app -> always dormant (no laser conflict with ft_pointer)
+    assert(decide_gate(true, VrScene::None, false, true) == off);
+    assert(decide_gate(true, VrScene::None, true, true) == off);
+    // Standalone VR game -> local driver_fht active (even when dashboard briefly opens, avoiding role flap)
+    const VrGamesDecision game_on{true, false, true, true};
+    assert(decide_gate(true, VrScene::Game, false, false) == game_on);
+    assert(decide_gate(true, VrScene::Game, true, true) == game_on);
+    // Steam Link PCVR -> local driver_fht ALWAYS stays dormant (avoids vrlink fht_hand bug)
+    assert(decide_gate(true, VrScene::Link, false, false) == (VrGamesDecision{false, false, false, true}));
+    assert(decide_gate(true, VrScene::Link, false, true) == (VrGamesDecision{false, true, true, true}));
+    assert(decide_gate(true, VrScene::Link, true, true) == (VrGamesDecision{false, true, false, true}));
+
+    // Wire packet layout matches FHT1 v2 expected by driver_fht
+    HandFrame lf{}, rf{};
+    lf.hand = make_hand(Side::Left, {-0.15f, -0.1f, -0.4f}, 12345, 1.0f, 0.04f, 0.08f);
+    rf.hand = make_hand(Side::Right, {0.15f, -0.1f, -0.4f}, 12345, 1.0f, 0.005f, 0.08f);
+    rf.buttons = wire::kIndexPinch;
+    rf.pinch[0] = 1.0f;
+    wire::Packet pkt = make_packet(lf, rf, 42, 12345);
+    assert(pkt.magic == wire::kMagic && pkt.version == wire::kVersion && pkt.size == sizeof(wire::Packet));
+    assert(pkt.sequence == 42 && pkt.hands[0].tracked == 1 && pkt.hands[1].tracked == 1);
+    assert((pkt.hands[1].buttons & wire::kIndexPinch) != 0);
+
+    // HeldDetector yields side when physical controller sits in palm and releases once put down
+    HeldDetector hd;
+    auto t0 = HandoverClock::now();
+    assert(hd.update(t0, true, {0.2f, 1.0f, -0.3f}, {0, 0, 0}, true, {0.22f, 1.0f, -0.3f}, {0, 0, 1}));
+    assert(!hd.update(t0 + std::chrono::seconds(2), true, {0.2f, 1.0f, -0.3f}, {0, 0, 0}, false, {}, {0, 0, 1}));
+}
+
 }  // namespace
 
 int main() {
@@ -280,6 +320,7 @@ int main() {
     test_gestures_and_publisher();
     test_profile_and_model_resolution();
     test_ume_procrustes();
+    test_vr_games_gating_and_wire();
     std::printf("umeframe bridge_test: ok\n");
     return 0;
 }
