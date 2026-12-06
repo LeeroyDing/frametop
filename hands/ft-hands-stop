@@ -19,10 +19,10 @@ ft_hands() {   # PID: a process of this user running an ft-hands program
   local comm exe
   [[ $1 =~ ^[0-9]+$ ]] && [ -O "/proc/$1" ] || return 1
   { read -r comm < "/proc/$1/comm"; } 2>/dev/null || return 1
-  [ "$comm" = ft-hands ] || [ "$comm" = exe ] || return 1
+  [ "$comm" = ft-hands ] || [ "$comm" = ft-hands-ume ] || [ "$comm" = exe ] || return 1
   exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
   exe=${exe% (deleted)}   # replaced on disk while it runs (an update)
-  [ "${exe##*/}" = ft-hands ]
+  [ "${exe##*/}" = ft-hands ] || [ "${exe##*/}" = ft-hands-ume ]
 }
 argv() { { tr '\0' '\n' < "/proc/$1/cmdline"; } 2>/dev/null; }
 mine() {   # PID: the ft-hands of PIDFILE, or one from before pidfiles started with exactly ARG...
