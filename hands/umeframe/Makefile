@@ -24,24 +24,29 @@ OPENVR_RPATH := /opt/steamvr/bin/linuxarm64:$(OPENVR_LIB)
 CXXFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-psabi
 CXXFLAGS += -std=c++17 -I. -Ibuild/include -Ibuild/ort/include
 
-UME_CORE = common/config.cpp common/json.cpp gestures/gestures.cpp \
+UME_CORE = common/config.cpp common/json.cpp common/udp.cpp gestures/gestures.cpp \
+           output/hand_processor.cpp output/packet.cpp \
+           daemon/head_feed.cpp \
            backends/ort_session.cpp \
            backends/mediapipe/mp_hands.cpp backends/mediapipe/hand_fusion.cpp \
            backends/mediapipe/meta_det.cpp backends/mediapipe/mediapipe_backend.cpp \
            backends/umetrack/ume_geometry.cpp backends/umetrack/microgestures.cpp \
            backends/umetrack/crop_encoder.cpp backends/umetrack/umetrack_backend.cpp \
-           bridge.cpp
+           bridge.cpp vr_games.cpp
+
+DRIVER_SRC = driver/driver_fht.cpp common/config.cpp common/udp.cpp \
+             output/packet.cpp output/steamvr_skeleton.cpp
 
 FT_SHARED = ../track/calib.cpp ../track/calibfile.cpp ../track/park.cpp ../track/pidfile.cpp ../track/npuserver.cpp
 
-HDR = $(wildcard *.h fht/*.h common/*.h gestures/*.h backends/*.h backends/mediapipe/*.h backends/umetrack/*.h) \
+HDR = $(wildcard *.h fht/*.h common/*.h gestures/*.h output/*.h daemon/*.h backends/*.h backends/mediapipe/*.h backends/umetrack/*.h) \
       ../camd/fhring.h ../include/fh_hands.h ../include/fh_gestures.h ../include/fh_calib.h \
       ../track/calib.h ../track/calibfile.h ../track/cpus.h ../track/park.h ../track/pidfile.h ../track/npuserver.h \
-      ../../conf/ft_conf.h
+      ../../conf/ft_conf.h ../../conf/vrscene.h
 
-all: build/ft-hands-ume
+all: build/ft-hands-ume build/driver_fht.so
 
-build/include/openvr.h: ../../scripts/openvr.sh
+build/include/openvr.h build/include/openvr_driver.h: ../../scripts/openvr.sh
 	@bash -c '. ../../scripts/openvr.sh'
 
 build/ort/include/onnxruntime_c_api.h build/ort/lib/libonnxruntime.so:
@@ -60,7 +65,16 @@ build/ft-hands-ume: main.cpp $(UME_CORE) $(FT_SHARED) $(HDR) build/include/openv
 	  $(ORT_LDFLAGS) -L$(OPENVR_LIB) -lopenvr_api -Wl,-rpath,$(OPENVR_RPATH) -ljsoncpp -lpthread
 	strip --strip-unneeded $@
 
+build/driver_fht.so: $(DRIVER_SRC) $(HDR) build/include/openvr_driver.h
+	@mkdir -p build
+	$(CXX) -std=c++17 -O2 -ffunction-sections -fdata-sections -fPIC -shared -fvisibility=hidden \
+	  -fno-math-errno -Wall -Wextra -Wno-unused-parameter -Wno-psabi \
+	  -I. -Ibuild/include \
+	  -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL,--gc-sections \
+	  -o $@ $(DRIVER_SRC) -lpthread
+	strip --strip-unneeded $@
+
 clean:
-	rm -f build/ft-hands-ume
+	rm -f build/ft-hands-ume build/driver_fht.so
 
 .PHONY: all clean

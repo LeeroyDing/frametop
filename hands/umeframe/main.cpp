@@ -16,9 +16,11 @@
 #include "../track/pidfile.h"
 #include "backends/umetrack/umetrack_backend.h"
 #include "bridge.h"
+#include "vr_games.h"
 
 #include <fcntl.h>
 #include <openvr.h>
+#include "../../conf/vrscene.h"
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -232,7 +234,8 @@ fht::CameraCalibration to_fht_calib(const Camera& c) {
     return out;
 }
 
-// Polls OpenVR Standing-universe HMD poses on a background thread into UmeHeadHistory.
+// Polls OpenVR Standing-universe HMD poses, scene app state (VR game / Steam Link / none),
+// dashboard visibility, and physical controller poses on a background thread.
 class HeadPosePoller {
 public:
     explicit HeadPosePoller(bool enable) : enabled_(enable) {
@@ -248,6 +251,13 @@ public:
         return hist_.at(capture_ns, out);
     }
     bool connected() const { return connected_.load(); }
+    fht::vrgames::VrScene scene() const { return static_cast<fht::vrgames::VrScene>(scene_.load()); }
+    bool dashboard_visible() const { return dashboard_visible_.load(); }
+    void controllers(fht::vrgames::LocalControllerPose out[2]) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        out[0] = ctl_[0];
+        out[1] = ctl_[1];
+    }
 
 private:
     static fht::Pose pose_from_hmd(const vr::HmdMatrix34_t& m) {
@@ -257,8 +267,17 @@ private:
         return {{m.m[0][3], m.m[1][3], m.m[2][3]}, fht::quat_from_basis(x, y, z)};
     }
 
+    static bool is_virtual_hand_or_pointer(vr::IVRSystem* sys, uint32_t idx) {
+        char type[96] = "", serial[96] = "";
+        sys->GetStringTrackedDeviceProperty(idx, vr::Prop_ControllerType_String, type, sizeof(type));
+        sys->GetStringTrackedDeviceProperty(idx, vr::Prop_SerialNumber_String, serial, sizeof(serial));
+        return std::strcmp(type, "ft_pointer") == 0 || std::strncmp(serial, "FHT-HAND", 8) == 0;
+    }
+
     void run() {
         vr::IVRSystem* sys = nullptr;
+        uint64_t t_scene = 0, t_ctl_scan = 0;
+        uint32_t ctl_idx[2] = {vr::k_unTrackedDeviceIndexInvalid, vr::k_unTrackedDeviceIndexInvalid};
         while (!stop_.load()) {
             if (!sys) {
                 vr::EVRInitError err = vr::VRInitError_None;
@@ -266,11 +285,15 @@ private:
                 if (!sys || err != vr::VRInitError_None) {
                     sys = nullptr;
                     connected_.store(false);
+                    scene_.store(static_cast<uint8_t>(fht::vrgames::VrScene::None));
+                    dashboard_visible_.store(false);
                     for (int i = 0; i < 20 && !stop_.load(); ++i)
                         std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     continue;
                 }
                 connected_.store(true);
+                t_scene = t_ctl_scan = 0;
+                ctl_idx[0] = ctl_idx[1] = vr::k_unTrackedDeviceIndexInvalid;
                 std::printf("ft-hands-ume: OpenVR connected (room-space HMD tracking active)\n");
                 std::fflush(stdout);
             }
@@ -286,15 +309,61 @@ private:
                 vr::VR_Shutdown();
                 sys = nullptr;
                 connected_.store(false);
+                scene_.store(static_cast<uint8_t>(fht::vrgames::VrScene::None));
+                dashboard_visible_.store(false);
                 continue;
             }
-            vr::TrackedDevicePose_t hmd{};
-            sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0.0f, &hmd, 1);
-            if (hmd.bPoseIsValid) {
-                const int64_t now = static_cast<int64_t>(mono_ns());
-                const fht::Pose p = pose_from_hmd(hmd.mDeviceToAbsoluteTracking);
+            const uint64_t now_ns = mono_ns();
+            if (now_ns - t_scene > 250'000'000ull) {
+                t_scene = now_ns;
+                fht::vrgames::VrScene sc = fht::vrgames::VrScene::None;
+                if (vr::VRApplications()) {
+                    const ftscene::Kind k = ftscene::Classify();
+                    sc = k == ftscene::Kind::Game   ? fht::vrgames::VrScene::Game
+                         : k == ftscene::Kind::Link ? fht::vrgames::VrScene::Link
+                                                    : fht::vrgames::VrScene::None;
+                }
+                scene_.store(static_cast<uint8_t>(sc));
+                const bool dash = vr::VROverlay() ? vr::VROverlay()->IsDashboardVisible() : false;
+                dashboard_visible_.store(dash);
+            }
+            if (now_ns - t_ctl_scan > 1'000'000'000ull) {
+                t_ctl_scan = now_ns;
+                uint32_t found[2] = {vr::k_unTrackedDeviceIndexInvalid, vr::k_unTrackedDeviceIndexInvalid};
+                for (uint32_t i = 1; i < vr::k_unMaxTrackedDeviceCount; ++i) {
+                    if (sys->GetTrackedDeviceClass(i) != vr::TrackedDeviceClass_Controller) continue;
+                    if (is_virtual_hand_or_pointer(sys, i)) continue;
+                    const vr::ETrackedControllerRole r = sys->GetControllerRoleForTrackedDeviceIndex(i);
+                    if (r == vr::TrackedControllerRole_LeftHand) found[0] = i;
+                    else if (r == vr::TrackedControllerRole_RightHand) found[1] = i;
+                }
+                ctl_idx[0] = found[0];
+                ctl_idx[1] = found[1];
+            }
+            vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount]{};
+            sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0.0f, poses,
+                                                 vr::k_unMaxTrackedDeviceCount);
+            const auto& hmd = poses[vr::k_unTrackedDeviceIndex_Hmd];
+            fht::vrgames::LocalControllerPose lc[2];
+            for (int s = 0; s < 2; ++s) {
+                if (ctl_idx[s] < vr::k_unMaxTrackedDeviceCount) {
+                    const auto& c = poses[ctl_idx[s]];
+                    if (c.bDeviceIsConnected && c.bPoseIsValid) {
+                        const auto& m = c.mDeviceToAbsoluteTracking.m;
+                        lc[s].valid = true;
+                        lc[s].pos = {m[0][3], m[1][3], m[2][3]};
+                        lc[s].dir = {m[0][2], m[1][2], m[2][2]};
+                        lc[s].vel = {c.vVelocity.v[0], c.vVelocity.v[1], c.vVelocity.v[2]};
+                    }
+                }
+            }
+            {
                 std::lock_guard<std::mutex> lk(mu_);
-                hist_.add(now, p);
+                if (hmd.bPoseIsValid) {
+                    hist_.add(static_cast<int64_t>(now_ns), pose_from_hmd(hmd.mDeviceToAbsoluteTracking));
+                }
+                ctl_[0] = lc[0];
+                ctl_[1] = lc[1];
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(8));
         }
@@ -307,8 +376,11 @@ private:
     bool enabled_ = false;
     std::atomic<bool> stop_{false};
     std::atomic<bool> connected_{false};
+    std::atomic<uint8_t> scene_{0};
+    std::atomic<bool> dashboard_visible_{false};
     mutable std::mutex mu_;
     fht::bridge::UmeHeadHistory hist_;
+    fht::vrgames::LocalControllerPose ctl_[2];
     std::thread thread_;
 };
 
@@ -549,6 +621,15 @@ int main(int argc, char** argv) {
 
     HeadPosePoller head_poller(use_openvr);
     fht::bridge::RoomHandSmoother smoother(smooth_preset);
+    fht::vrgames::VrGamesStreamer vr_games;
+    vr_games.configure(ucfg);
+    auto reload_vr_games = [&] {
+        const std::string v = setting("HANDS_VR_GAMES");
+        const bool on = (v == "1" || v == "true" || v == "on" || v == "yes");
+        const std::string pc_host = setting("HANDS_VR_GAMES_PC_HOST");
+        vr_games.set_enabled(on && publish && use_openvr, pc_host.empty() ? "auto" : pc_host);
+    };
+    reload_vr_games();
 
     // Mono frame-set sync (exact same lead/follow logic as hands/track/main.cpp).
     std::vector<std::string> lead, follow;
@@ -622,8 +703,8 @@ int main(int argc, char** argv) {
     };
     write_sides();
 
-    bool parked = false, lent = false;
-    uint64_t t_park = 0, t_hands_want = 0, t_want_hz = 0, t_sides = 0, t_profile = mono_ns();
+    bool parked = false, lent = false, vr_gestures_suppressed = false;
+    uint64_t t_park = 0, t_hands_want = 0, t_want_hz = 0, t_sides = 0, t_vr_cfg = mono_ns(), t_profile = mono_ns();
     double want_hz = 0.0;
     const uint64_t start_ns = mono_ns();
     uint64_t t_status = start_ns, next_ns = 0;
@@ -646,12 +727,20 @@ int main(int argc, char** argv) {
             break;
         }
         const uint64_t now_loop = mono_ns();
+        if (publish && now_loop - t_vr_cfg > 1'000'000'000ull) {
+            t_vr_cfg = now_loop;
+            reload_vr_games();
+        }
         if (publish && now_loop - t_park > 250'000'000ull) {
             t_park = now_loop;
             struct stat pst{};
             ParkInputs in;
             in.testbench = file_fresh(testbench_file);
             in.park = stat(park_file.c_str(), &pst) == 0;
+            // Stay unparked during VR games when HANDS_VR_GAMES=1 even under HANDS_MODE=frametop.
+            if (in.park && vr_games.peek(head_poller.scene(), head_poller.dashboard_visible()).unpark_for_game) {
+                in.park = false;
+            }
             in.held = file_fresh(held_file);
             in.needed = file_fresh(needed_file);
             const ParkState ps = park_decide(in);
@@ -788,6 +877,12 @@ int main(int argc, char** argv) {
         step_ms_sum += step_ms;
         ++sets_done;
 
+        fht::vrgames::LocalControllerPose ctl[2];
+        head_poller.controllers(ctl);
+        const fht::vrgames::VrGamesDecision vr_dec =
+            vr_games.step(head_poller.scene(), head_poller.dashboard_visible(), bout, head_pose, head_valid,
+                          static_cast<int64_t>(capture_ns), ctl);
+
         float prof_scale = 1.0f;
         std::array<float, 5> prof_digits{1, 1, 1, 1, 1};
         bool prof_settled = false;
@@ -813,7 +908,17 @@ int main(int argc, char** argv) {
             (s == 0 ? left_sets : right_sets)++;
         }
 
-        if (gestures_on) gestures.update(ptrs[0], ptrs[1], static_cast<int64_t>(capture_ns));
+        if (gestures_on) {
+            if (vr_dec.suppress_frametop_gestures) {
+                if (!vr_gestures_suppressed) {
+                    gestures.release(static_cast<int64_t>(capture_ns));
+                    vr_gestures_suppressed = true;
+                }
+            } else {
+                vr_gestures_suppressed = false;
+                gestures.update(ptrs[0], ptrs[1], static_cast<int64_t>(capture_ns));
+            }
+        }
         const uint64_t pub_ns = mono_ns();
         if (publish) {
             pub.write(snaps, capture_ns, pub_ns, head_pose, head_valid);
@@ -841,11 +946,12 @@ int main(int argc, char** argv) {
             const double cpu1 = cpu_seconds();
             std::sort(lat_ms.begin(), lat_ms.end());
             const double med_lat = lat_ms.empty() ? 0.0 : lat_ms[lat_ms.size() / 2];
-            std::printf("%5.1fs %4.1f sets/s  step %4.1f ms  latency %4.1f ms  L %2.0f%% R %2.0f%%  skipped %d  room:%s  %s  CPU %3.0f%%\n",
+            const std::string vr_tag = vr_games.status_tag();
+            std::printf("%5.1fs %4.1f sets/s  step %4.1f ms  latency %4.1f ms  L %2.0f%% R %2.0f%%  skipped %d  room:%s%s%s  %s  CPU %3.0f%%\n",
                         (pub_ns - start_ns) / 1e9, sets_done / dt, sets_done ? step_ms_sum / sets_done : 0.0, med_lat,
                         sets_done ? 100.0 * left_sets / sets_done : 0.0, sets_done ? 100.0 * right_sets / sets_done : 0.0,
-                        passed_by, head_poller.connected() ? "on" : "off", ume_handle->status_summary().c_str(),
-                        100.0 * (cpu1 - cpu0) / dt);
+                        passed_by, head_poller.connected() ? "on" : "off", vr_tag.empty() ? "" : "  ", vr_tag.c_str(),
+                        ume_handle->status_summary().c_str(), 100.0 * (cpu1 - cpu0) / dt);
             std::fflush(stdout);
             t_status = pub_ns;
             cpu0 = cpu1;
