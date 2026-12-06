@@ -207,6 +207,74 @@ def bundled(kind, tree=REPO):
     return validate(json.loads(path.read_text()), kind)
 
 
+# Fork-local experimental UmeFrame backend (hands/umeframe/main.cpp, ft-hands-ume). Injected into
+# hands catalogs returned by load() so upstream GitHub catalog refreshes cannot overwrite or hide it.
+LEEROY_EXP_ENTRY = {
+    "name": "leeroy-exp",
+    "title": "Leeroy's experimental",
+    "kind": "custom",
+    "status": "builtin",
+    "summary": "UmeFrame stereo temporal hand tracker (UmeTrack / Meta DPE drop-in) with room-space smoothing.",
+    "notes": (
+        "Experimental fork backend (ft-hands-ume) ported from Minty245/UmeFrame. Uses 96x96 pinhole crops, "
+        "temporal ConvRNN memory, and Meta-style PoweredOneEuroFilterV3 room-space smoothing on top of "
+        "Frametop's ft-camd ring, pointer, cutouts, and handview.\n\n"
+        "Models live locally in ~/.local/share/frametop/hands/umeframe (or HANDS_UME_MODELS): "
+        "auto-selects Meta Quest 3 fwdpe_* models if present, else split or monolithic public UmeTrack models."
+    ),
+    "cost": "Split 96x96 encoder (~14 ms CPU at 30 Hz; Hexagon NPU offload spike supported) + under 1 ms head.",
+}
+
+
+def ume_models_dir(conf=None):
+    """Folder where ft-hands-ume looks for local UmeTrack / Meta DPE and MediaPipe ONNX models."""
+    v = os.environ.get("FT_HANDS_UME_MODELS")
+    if v is None:
+        v = (conf if conf is not None else read_conf()).get("HANDS_UME_MODELS", "")
+    v = v.strip()
+    if v:
+        return Path(os.path.expanduser(v))
+    data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
+    return Path(data) / "frametop" / "hands" / "umeframe"
+
+
+def ume_models_ready(conf=None):
+    """True when ft-hands-ume has both MediaPipe finder models and either UmeTrack or Meta DPE models locally."""
+    root = ume_models_dir(conf)
+    mp_ok = any(
+        ((d / "palm_detection_lite.onnx").is_file() and (d / "hand_landmark_lite.onnx").is_file())
+        or ((d / "hand_detector.onnx").is_file() and (d / "hand_landmarks_detector.onnx").is_file())
+        for d in (root / "mediapipe", root)
+    )
+    if not mp_ok:
+        return False
+    for d in (root / "umetrack", root):
+        has_skel = (d / "umetrack_hand_model.json").is_file() or (d / "hand_model.json").is_file()
+        if not has_skel:
+            continue
+        if (d / "umetrack_enc_int8.onnx").is_file() and (d / "umetrack_head_2view.onnx").is_file():
+            return True
+        if (d / "umetrack_enc.onnx").is_file() and (d / "umetrack_head_2view.onnx").is_file():
+            return True
+        if (d / "umetrack_2view_int8.onnx").is_file() or (d / "umetrack_2view.onnx").is_file():
+            return True
+        if (d / "fwdpe_2view_int8.onnx").is_file() or (d / "fwdpe_2view.onnx").is_file():
+            return True
+        if ((d / "fwdpe_enc_int8.onnx").is_file() or (d / "fwdpe_enc.onnx").is_file()) and (d / "fwdpe_head_2view.onnx").is_file():
+            return True
+    return False
+
+
+def _with_local_entries(kind, cat):
+    if kind != "hands":
+        return cat
+    if any(e["name"] == LEEROY_EXP_ENTRY["name"] for e in cat["models"]):
+        return cat
+    out = dict(cat)
+    out["models"] = [*cat["models"], dict(LEEROY_EXP_ENTRY)]
+    return validate(out, kind)
+
+
 def cached(kind):
     """GitHub's copy from the last refresh, if it's still valid: (catalog, branch, fetched unix)."""
     try:
@@ -222,8 +290,8 @@ def load(kind, tree=REPO):
     ch = channel(tree)
     c = cached(kind)
     if c and ch and c[1] == ch:
-        return c[0], f"github {ch}"
-    return bundled(kind, tree), "this install"
+        return _with_local_entries(kind, c[0]), f"github {ch}"
+    return _with_local_entries(kind, bundled(kind, tree)), "this install"
 
 
 def refresh(kind, tree=REPO, timeout=15):
