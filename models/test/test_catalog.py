@@ -194,6 +194,40 @@ class Store(unittest.TestCase):
         self.assertIsNone(catalog.resolve("hands", "latest", self.tree, cat)["folder"])
         self.assertIsNone(catalog.resolve("hands", "stock", self.tree, cat)["folder"])
 
+    def test_leeroy_exp_injected_and_builtin(self):
+        cat, _ = catalog.load("hands", REPO)
+        e = catalog.entry(cat, "leeroy-exp")
+        self.assertIsNotNone(e)
+        self.assertEqual(e["title"], "Leeroy's experimental")
+        self.assertEqual(e["status"], "builtin")
+        r = catalog.resolve("hands", "leeroy-exp", REPO, cat)
+        self.assertEqual(r["name"], "leeroy-exp")
+        self.assertIsNone(r["folder"])
+        # Survives a GitHub-cached catalog that does not list leeroy-exp.
+        (self.tree / "hands").mkdir(parents=True)
+        raw_hands = json.loads((REPO / "hands" / "models.json").read_text())
+        (self.tree / "hands" / "models.json").write_text(json.dumps(raw_hands))
+        (self.tree / ".frametop-release").write_text("CHANNEL=stable\n")
+        catalog.CACHE.mkdir(parents=True, exist_ok=True)
+        (catalog.CACHE / "hands.json").write_text(json.dumps({"branch": "main", "fetched": 0, "catalog": raw_hands}))
+        cat_gh, src = catalog.load("hands", self.tree)
+        self.assertEqual(src, "github main")
+        self.assertIsNotNone(catalog.entry(cat_gh, "leeroy-exp"))
+
+    def test_ume_models_ready(self):
+        root = self.tree / "ume"
+        with mock.patch.dict(os.environ, {"FT_HANDS_UME_MODELS": str(root)}):
+            self.assertFalse(catalog.ume_models_ready())
+            (root / "mediapipe").mkdir(parents=True)
+            (root / "umetrack").mkdir(parents=True)
+            (root / "mediapipe" / "palm_detection_lite.onnx").write_bytes(b"p")
+            (root / "mediapipe" / "hand_landmark_lite.onnx").write_bytes(b"l")
+            self.assertFalse(catalog.ume_models_ready())
+            (root / "umetrack" / "umetrack_hand_model.json").write_text("{}")
+            (root / "umetrack" / "umetrack_enc_int8.onnx").write_bytes(b"e")
+            (root / "umetrack" / "umetrack_head_2view.onnx").write_bytes(b"h")
+            self.assertTrue(catalog.ume_models_ready())
+
     def test_channel(self):
         self.assertIsNone(catalog.channel(self.tree))
         (self.tree / ".git").mkdir()
