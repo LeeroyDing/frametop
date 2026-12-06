@@ -188,6 +188,24 @@ def main():
         def forward(self, crops):
             return self.backbone(crops)
 
+    class UmeStage03(nn.Module):
+        def __init__(self, m):
+            super().__init__()
+            self.layers = nn.Sequential(*list(m._feature_extractor._image_backbone[0]._layers[:4]))
+
+        def forward(self, crops):
+            return self.layers(crops)
+
+    class UmeStage4(nn.Module):
+        def __init__(self, m):
+            super().__init__()
+            bb = m._feature_extractor._image_backbone
+            self.s4 = bb[0]._layers[4]
+            self.proj = bb[1]
+
+        def forward(self, s3):
+            return self.proj(self.s4(s3))
+
     class UmeHead(nn.Module):
         def __init__(self, m, views):
             super().__init__()
@@ -250,6 +268,17 @@ def main():
             input_names=["crops"],
             output_names=["feats"],
             dynamic_axes={"crops": {0: "crops"}, "feats": {0: "crops"}},
+            opset_version=17,
+            dynamo=False,
+        )
+        stage4 = UmeStage4(m).eval()
+        torch.onnx.export(
+            stage4,
+            (torch.rand(4, 128, 12, 12),),
+            os.path.join(ume_stage, "umetrack_stage4.onnx"),
+            input_names=["s3"],
+            output_names=["feats"],
+            dynamic_axes={"s3": {0: "crops"}, "feats": {0: "crops"}},
             opset_version=17,
             dynamo=False,
         )
@@ -373,7 +402,29 @@ def main():
     so = ort.SessionOptions()
     so.intra_op_num_threads = 1
     ort.InferenceSession(os.path.join(ume_stage, "umetrack_enc_int8.onnx"), so)
-    print(f"[umetrack] staged split models in {ume_stage} ({len(crops)} calibration batches)", flush=True)
+
+    # Quantize Stage 4 + 1x1 projection ([N, 128, 12, 12] -> [N, 72, 6, 6]) on real Stage 3 features
+    # so Phase 2 Hexagon HMX (Stages 0-3) finishes Stage 4 in ~0.8 ms (1 hand) / ~1.5 ms (2 hands) on CPU.
+    s03 = UmeStage03(m).eval()
+    s3_calib = []
+    with torch.no_grad():
+        for item in crops:
+            s3_calib.append({"s3": s03(torch.from_numpy(item["crops"])).numpy()})
+    pre_s4 = os.path.join(work, "pre_stage4.onnx")
+    quant_pre_process(os.path.join(ume_stage, "umetrack_stage4.onnx"), pre_s4)
+    quantize_static(
+        pre_s4,
+        os.path.join(ume_stage, "umetrack_stage4_int8.onnx"),
+        EncReader(s3_calib),
+        quant_format=QuantFormat.QDQ,
+        per_channel=True,
+        weight_type=QuantType.QInt8,
+        activation_type=QuantType.QUInt8,
+        op_types_to_quantize=["Conv"],
+        calibrate_method=CalibrationMethod.MinMax,
+    )
+    ort.InferenceSession(os.path.join(ume_stage, "umetrack_stage4_int8.onnx"), so)
+    print(f"[umetrack] staged split + stage4 models in {ume_stage} ({len(crops)} calibration batches)", flush=True)
 
     if args.mediapipe_dir:
         mp_dst = os.path.join(stage, "mediapipe")
