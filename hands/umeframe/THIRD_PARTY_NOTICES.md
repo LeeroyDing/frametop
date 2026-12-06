@@ -4,7 +4,7 @@ This experimental hand-tracking backend (`ft-hands-ume`) incorporates and adapts
 
 ## UmeFrame (MIT License)
 
-Core tracking backend (`fht/`, `common/`, `gestures/`, `backends/`) adapted from [Minty245/UmeFrame](https://github.com/Minty245/UmeFrame) (commit `20489d97`).
+Core tracking backend, wire protocol, skeletal conversion, and optional SteamVR skeletal driver (`fht/`, `common/`, `gestures/`, `backends/`, `output/`, `daemon/`, `driver/`) adapted from [Minty245/UmeFrame](https://github.com/Minty245/UmeFrame).
 See [`LICENSE.UmeFrame`](LICENSE.UmeFrame) for the full MIT license text.
 
 ## UmeTrack Model Architecture & Public Weights (CC BY-NC 4.0)
