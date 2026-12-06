@@ -112,8 +112,19 @@ bool recv_hello(int fd, uint8_t& tag, int& memfd, std::string& err) {
 
 }  // namespace
 
-NpuCropEncoder::NpuCropEncoder(std::string dir, std::shared_ptr<CropEncoder> fallback)
-    : dir_(std::move(dir)), fallback_(std::move(fallback)) {}
+NpuCropEncoder::NpuCropEncoder(std::string dir, std::shared_ptr<CropEncoder> fallback,
+                               std::string stage4_path, int stage4_threads)
+    : dir_(std::move(dir)), fallback_(std::move(fallback)) {
+    if (!stage4_path.empty() && access(stage4_path.c_str(), R_OK) == 0) {
+        std::string err;
+        if (stage4_.load(stage4_path, std::max(1, stage4_threads), err)) {
+            stage4_loaded_ = true;
+            stage4_label_ = stage4_path.find("_int8") != std::string::npos ? "s4-int8" : "s4-fp32";
+        } else {
+            last_err_ = "stage4 load failed: " + err;
+        }
+    }
+}
 
 NpuCropEncoder::~NpuCropEncoder() { close_conn(); }
 
@@ -129,6 +140,7 @@ void NpuCropEncoder::close_conn() {
         ::close(sock_);
         sock_ = -1;
     }
+    stage4_needed_ = false;
 }
 
 bool NpuCropEncoder::try_connect() {
@@ -202,18 +214,21 @@ bool NpuCropEncoder::try_connect() {
     }
 
     // Validate header: [0]=magic "UME1", [1]=channels, [2]=hw, [3]=max_crops.
+    // Accepts either final features (72x6x6) or Stage-3 features (128x12x12) when stage4_ is loaded.
     uint32_t hdr[4] = {};
     std::memcpy(hdr, map, sizeof(hdr));
     const uint32_t want_c = static_cast<uint32_t>(fallback_->feat_channels());
     const uint32_t want_hw = static_cast<uint32_t>(fallback_->feat_hw());
-    const size_t floats_per_crop = static_cast<size_t>(want_c) * want_hw * want_hw;
+    const bool is_full = (hdr[1] == want_c && hdr[2] == want_hw);
+    const bool is_stage3 = (stage4_loaded_ && hdr[1] == kStage3C && hdr[2] == kStage3Hw);
+    const size_t floats_per_crop = static_cast<size_t>(hdr[1]) * hdr[2] * hdr[2];
     const size_t need_bytes = kOutsOff + static_cast<size_t>(kMaxCrops) * floats_per_crop * sizeof(float);
-    if (hdr[0] != kMagic || hdr[1] != want_c || hdr[2] != want_hw || hdr[3] < kMaxCrops ||
+    if (hdr[0] != kMagic || (!is_full && !is_stage3) || hdr[3] < kMaxCrops ||
         static_cast<size_t>(st.st_size) < need_bytes) {
         munmap(map, static_cast<size_t>(st.st_size));
         ::close(fd);
-        last_err_ = "header mismatch (expected " + std::to_string(want_c) + "x" + std::to_string(want_hw) + "x" +
-                    std::to_string(want_hw) + ")";
+        last_err_ = "header mismatch (got " + std::to_string(hdr[1]) + "x" + std::to_string(hdr[2]) +
+                    ", stage4_loaded=" + (stage4_loaded_ ? "1" : "0") + ")";
         return false;
     }
 
@@ -221,6 +236,7 @@ bool NpuCropEncoder::try_connect() {
     shm_ = static_cast<uint8_t*>(map);
     shm_bytes_ = static_cast<size_t>(st.st_size);
     out_floats_per_crop_ = floats_per_crop;
+    stage4_needed_ = is_stage3;
     last_err_.clear();
     return true;
 }
@@ -251,14 +267,34 @@ bool NpuCropEncoder::encode(const float* crops, int n_crops, std::vector<float>&
         }
         if (ok) {
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const auto t1 = std::chrono::steady_clock::now();
             const size_t total = static_cast<size_t>(n_crops) * out_floats_per_crop_;
-            out_feats.resize(total);
-            std::memcpy(out_feats.data(), shm_ + kOutsOff, total * sizeof(float));
-            npu_ms_sum_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            ++npu_calls_;
-            return true;
+            if (!stage4_needed_) {
+                out_feats.resize(total);
+                std::memcpy(out_feats.data(), shm_ + kOutsOff, total * sizeof(float));
+                npu_ms_sum_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                ++npu_calls_;
+                return true;
+            }
+            // Stage-3 mode: NPU returned [N, 128, 12, 12]; finish Stage 4 + 1x1 projection in C++ ORT.
+            Tensor s3_in{"s3", {static_cast<int64_t>(n_crops), kStage3C, kStage3Hw, kStage3Hw}, {}};
+            s3_in.data.resize(total);
+            std::memcpy(s3_in.data.data(), shm_ + kOutsOff, total * sizeof(float));
+            Tensor s4_out{"feats", {}, {}};
+            std::vector<Tensor*> ins = {&s3_in}, outs = {&s4_out};
+            std::string s4_err;
+            if (stage4_.run(ins, outs, s4_err)) {
+                const auto t2 = std::chrono::steady_clock::now();
+                out_feats = std::move(s4_out.data);
+                npu_ms_sum_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                stage4_ms_sum_ += std::chrono::duration<double, std::milli>(t2 - t1).count();
+                ++npu_calls_;
+                return true;
+            }
+            last_err_ = "stage4 failed: " + s4_err;
+        } else {
+            last_err_ = "request failed or timed out";
         }
-        last_err_ = "request failed or timed out";
         close_conn();
     }
     ++cpu_fallbacks_;
@@ -266,11 +302,17 @@ bool NpuCropEncoder::encode(const float* crops, int n_crops, std::vector<float>&
 }
 
 std::string NpuCropEncoder::status_summary() const {
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), "npu-ume %s (npu %d calls %.2f ms avg, cpu %d fallbacks%s%s)",
-                  connected() ? "connected" : "cpu-fallback", npu_calls_,
-                  npu_calls_ ? npu_ms_sum_ / npu_calls_ : 0.0, cpu_fallbacks_,
-                  last_err_.empty() ? "" : ", last: ", last_err_.c_str());
+    char buf[192];
+    if (connected() && stage4_needed_) {
+        std::snprintf(buf, sizeof(buf), "npu-ume-%s connected (npu %.2f + s4 %.2f ms avg, %d calls, cpu %d fallbacks)",
+                      stage4_label_.c_str(), npu_calls_ ? npu_ms_sum_ / npu_calls_ : 0.0,
+                      npu_calls_ ? stage4_ms_sum_ / npu_calls_ : 0.0, npu_calls_, cpu_fallbacks_);
+    } else {
+        std::snprintf(buf, sizeof(buf), "npu-ume %s (npu %d calls %.2f ms avg, cpu %d fallbacks%s%s)",
+                      connected() ? "connected" : "cpu-fallback", npu_calls_,
+                      npu_calls_ ? npu_ms_sum_ / npu_calls_ : 0.0, cpu_fallbacks_,
+                      last_err_.empty() ? "" : ", last: ", last_err_.c_str());
+    }
     return buf;
 }
 
