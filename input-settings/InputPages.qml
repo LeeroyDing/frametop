@@ -2144,6 +2144,23 @@ Item {
                             Component.onCompleted: backend.reloadModels()
                         }
                     }
+                    Controls.Switch {
+                        id: handsVrGamesSwitch
+                        objectName: "handsVrGamesSwitch"
+                        Kirigami.FormData.label: "VR games (experimental):"
+                        text: "31-bone skeletal hands in VR games & PCVR"
+                        checked: !!backend.handsVrGames.on
+                        enabled: !!backend.handsVrGames.on || (!!backend.handsVrGames.model_ok && !!backend.handsVrGames.ready)
+                        onToggled: backend.setHandsVrGames(checked)
+                    }
+                    Controls.Label {
+                        objectName: "handsVrGamesNote"
+                        Layout.maximumWidth: Kirigami.Units.gridUnit * 30
+                        wrapMode: Text.Wrap
+                        opacity: 0.7
+                        font: Kirigami.Theme.smallFont
+                        text: backend.handsVrGames.note || ""
+                    }
 
                     // Three ways the hands work the desktop, each on its own (handsmode.METHODS).
                     Kirigami.Separator { Kirigami.FormData.isSection: true; Kirigami.FormData.label: "How hands control the desktop" }

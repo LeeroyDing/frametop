@@ -105,6 +105,7 @@ import handsrate  # noqa: E402  (the 60 fps switch: the cameras' mode and ft-han
 HANDSRATE = os.path.join(REPO, "hands", "handsrate.py")
 import handsnpu  # noqa: E402  (the NPU or CPU choice for the landmark model)
 HANDSNPU = os.path.join(REPO, "hands", "handsnpu.py")
+import handsvrgames  # noqa: E402  (experimental VR-game skeletal hands via driver_fht)
 # The 60 fps switch stays busy this long after a switch: each one stops XRService, and SteamVR
 # gives up on an XRService that stops more than five times in a minute.
 RATE_COOLDOWN = 15.0
@@ -2275,6 +2276,24 @@ class Backend(QObject):
                 self._npu_want = None
                 self.handsChanged.emit()
         threading.Thread(target=job, daemon=True).start()
+
+    # --- experimental VR-game skeletal hands (hands/handsvrgames.py) ---
+    @Property("QVariantMap", notify=handsChanged)
+    def handsVrGames(self):
+        """HANDS_VR_GAMES state for Leeroy's experimental backend: "on", "model_ok", "installed",
+        "registered", "ready", and "note". ft-hands-ume reloads the setting live (~1 s)."""
+        return handsvrgames.state(read_conf())
+
+    @Slot(bool)
+    def setHandsVrGames(self, on):
+        """Write HANDS_VR_GAMES=1|0 to frametop.conf; ft-hands-ume picks it up live without
+        restarting hand tracking or SteamVR once driver_fht is loaded."""
+        write_conf_value(handsvrgames.KEY, "1" if on else "0")
+        self.handsChanged.emit()
+        self.message.emit(
+            "VR game skeletal hands: " + ("on (active automatically in VR games)" if on else "off"),
+            False,
+        )
 
     # --- models (hands and eyes: models/catalog.py) ---
     def _model_view(self, kind):

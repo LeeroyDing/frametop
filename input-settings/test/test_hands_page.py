@@ -87,6 +87,24 @@ class Page(unittest.TestCase):
         self.assertEqual(self.sent[-1], ("model ultraleap", fis.HANDVIEW))
         self.assertIn("# mine", Path(fis.CONF_PATH).read_text())
 
+    def test_vr_games_switch(self):
+        # Off by default; writes HANDS_VR_GAMES=1|0 without touching the rest of frametop.conf,
+        # and reports whether Leeroy's experimental + driver_fht are ready.
+        st = self.b.handsVrGames
+        self.assertEqual((st["on"], st["model_ok"], st["ready"]), (False, False, False))
+        self.assertIn("Leeroy's experimental", st["note"])
+        fis.write_conf_value("HANDS_MODEL", "leeroy-exp")
+        st = self.b.handsVrGames
+        self.assertEqual((st["on"], st["model_ok"], st["ready"]), (False, True, False))
+        self.assertIn("install.sh", st["note"])
+        self.b.setHandsVrGames(True)
+        self.assertEqual(fis.read_conf()["HANDS_VR_GAMES"], "1")
+        self.assertTrue(self.b.handsVrGames["on"])
+        self.b.setHandsVrGames(False)
+        self.assertEqual(fis.read_conf()["HANDS_VR_GAMES"], "0")
+        self.assertFalse(self.b.handsVrGames["on"])
+        self.assertIn("# mine", Path(fis.CONF_PATH).read_text())
+
     def test_rate_switch_shows_the_camera_mode_and_runs_handsrate(self):
         # Off until the cameras are in the no-dark mode; the warning about the controllers always
         # there. The switch runs handsrate.py on the host with --now, shows what was asked while it

@@ -111,7 +111,7 @@ COMPONENTS = {
     'hands': ((), ('ft-hands', 'ft-camd')),
     'hands/rec': ((OPENVR, STB), ('ft-handpanel',)),
     'hands/pcvr': ((OPENVR,), ('ft-handspcvr',)),   # opt-in: hands/pcvr/install.sh installs its unit
-    'hands/umeframe': ((HANDS_API, OPENVR), ('ft-hands-ume',)),
+    'hands/umeframe': ((HANDS_API, OPENVR, 'conf/vrscene.h'), ('ft-hands-ume', 'driver_fht.so')),
     'camrec': ((*CAMGRAB_READS,), ('ft-camgrab',)),
     'avatar': ((MODELDEPS, STB), ('ft-model-import',)),
     # msquic is fetched at the commit together/build.sh pins, and stays built in the stage
@@ -320,6 +320,8 @@ def install_step(path):
     name = path.rsplit('/', 1)[-1]
     if path.startswith('pointer/driver/'):
         return 'pointer/driver/install.sh install from the live tree, then restart SteamVR (ask first)'
+    if path.startswith('hands/umeframe/driver/'):
+        return 'hands/umeframe/driver/install.sh install from the live tree, then restart SteamVR once (ask first)'
     if path == 'hands/models.pin':
         return 'the pinned hand models: hands/models.sh fetch from the live tree, or the full build'
     if path.startswith('setup/') or path in ETC:
