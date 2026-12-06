@@ -546,6 +546,25 @@ int main(int argc, char **argv) {
     auto has_models = [](const std::string &dir) {
         return access((dir + "/hand.ncnn.param").c_str(), R_OK) == 0 && access((dir + "/palm.ncnn.param").c_str(), R_OK) == 0;
     };
+    // Experimental UmeFrame backend (HANDS_MODEL=leeroy-exp): hand off directly to sibling
+    // ft-hands-ume with the exact same arguments (including --pidfile and --status), before
+    // loading ncnn or opening the ring. Skipped for --record-only, explicit --models, or fallback.
+    if (track && models.empty() && setting("HANDS_MODEL") == "leeroy-exp" && setting("HANDS_NO_UME") != "1") {
+        char self[4096] = "";
+        const ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+        const std::string self_path = n > 0 ? std::string(self, size_t(n)) : std::string(argv[0]);
+        const std::string dir = self_path.substr(0, self_path.rfind('/') + 1);
+        const std::string candidates[2] = {dir + "ft-hands-ume", dir + "../umeframe/build/ft-hands-ume"};
+        for (const std::string &ume : candidates) {
+            if (access(ume.c_str(), X_OK) != 0) continue;
+            setenv("FT_HANDS_FALLBACK_OK", "1", 1);
+            setenv("FT_HANDS_ORIG_BIN", self_path.c_str(), 1);
+            execv(ume.c_str(), argv);
+            std::perror(("execv " + ume).c_str());
+            break;
+        }
+        std::fprintf(stderr, "HANDS_MODEL=leeroy-exp: ft-hands-ume isn't built (hands/umeframe/build.sh): using the latest\n");
+    }
     if (models.empty()) {
         const std::string pick = setting("HANDS_MODEL");
         const bool name_ok = !pick.empty() && pick.size() <= 64 && std::isalnum((unsigned char)pick[0]) &&
@@ -553,6 +572,8 @@ int main(int argc, char **argv) {
                                  std::string::npos;
         if (pick == "stock" || pick == "off" || pick == "none") {
             models = model_root + "ncnn";
+        } else if (pick == "leeroy-exp") {
+            // Fell back from ft-hands-ume (e.g. local ONNX models not staged yet): use latest/stock quietly.
         } else if (name_ok && pick != "latest") {
             if (!int8 && has_models(model_root + "versions/" + pick)) models = model_root + "versions/" + pick;
             else if (!int8)
