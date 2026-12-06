@@ -285,10 +285,18 @@ public:
             }
             feat_c_ = cpu_enc->feat_channels();
             feat_hw_ = cpu_enc->feat_hw();
-            if (!npu_dir_.empty())
-                encoder_ = std::make_shared<NpuCropEncoder>(npu_dir_, std::move(cpu_enc));
-            else
+            if (!npu_dir_.empty()) {
+                // Stage 4 + 1x1 projection for Phase 2 Hexagon HMX Stage-3 mode: INT8 by default (~0.8 ms 1 hand /
+                // ~1.5 ms 2 hands, 1.4 mm vs FP32), or FP32 via FT_HANDS_UME_STAGE4=fp32 (0.02 mm vs FP32).
+                const char* s4_env = std::getenv("FT_HANDS_UME_STAGE4");
+                const bool want_fp32 = (model == "float") || (s4_env && std::string(s4_env) == "fp32");
+                std::string s4_path = prefix + (want_fp32 ? "stage4.onnx" : "stage4_int8.onnx");
+                if (access(s4_path.c_str(), R_OK) != 0) s4_path = prefix + "stage4.onnx";
+                if (access(s4_path.c_str(), R_OK) != 0) s4_path.clear();
+                encoder_ = std::make_shared<NpuCropEncoder>(npu_dir_, std::move(cpu_enc), s4_path, threads);
+            } else {
                 encoder_ = std::move(cpu_enc);
+            }
             split_ = true;
             if (auto_scale_ && access(hs_path.c_str(), R_OK) == 0) {
                 if (!scale_net_.load(hs_path, 1, error)) {

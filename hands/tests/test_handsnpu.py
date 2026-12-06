@@ -129,6 +129,16 @@ class HandsNpu(unittest.TestCase):
         with self.assertRaises(hn.NpuError):
             hn.switch(False, None, os.path.join(self.conf, "frametop.conf"))
 
+    def test_leeroy_exp_probes_ume_sock_and_unit(self):
+        self.write("HANDS_MODEL=leeroy-exp\n")
+        st = self.state()
+        self.assertTrue(st["npu"])
+        self.assertFalse(st["available"])
+        self.assertIn("npu/ume-npu.sh", st["note"])
+        os.makedirs(self.root + hn.DEFAULT_DIR, exist_ok=True)
+        open(self.root + hn.DEFAULT_DIR + "/" + hn.UME_SOCK, "w").close()
+        self.assertEqual(self.state(), {"npu": True, "available": True, "note": ""})
+
     def test_main(self):
         self.write("")
         code, out, _ = self.run_main("status", "--json")

@@ -1,5 +1,5 @@
 // "mediapipe" backend: MediaPipe palm detection + 21 landmarks in every tracking camera, fused into 3D hands in the
-// head frame (one camera: metric hand shape placed along the rays; two or more: triangulated). docs/BACKEND_CHOICE.md.
+// head frame (one camera: metric hand shape placed along the rays; two or more: triangulated). Ported from UmeFrame.
 #include <sys/stat.h>
 #include <unistd.h>
 
