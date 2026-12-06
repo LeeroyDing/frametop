@@ -51,22 +51,30 @@ private:
 };
 
 // Phase 2 Hexagon NPU encoder client over the ft-npud SOCK_SEQPACKET + sealed-memfd protocol
-// (protocol: npu/app/npud/ume_serve.py). Automatically falls back to `fallback` (OrtCropEncoder)
-// when the daemon is not running, busy, or fails a request, retrying periodically.
+// (protocol: npu/app/npud/ume_serve.py). Supports both:
+//   - Stage-3 mode: NPU returns [N, 128, 12, 12] (Stages 0-3 on Hexagon HMX FP16, 84.3% MACs),
+//     and this client finishes Stage 4 + 1x1 projection via a tiny C++ ORT session (~0.8-1.5 ms).
+//   - Full mode: NPU returns [N, 72, 6, 6] directly.
+// Automatically falls back to `fallback` (OrtCropEncoder) whenever the daemon is unavailable.
 class NpuCropEncoder : public CropEncoder {
 public:
     static constexpr uint32_t kMagic = 0x554D4531u;   // "UME1"
     static constexpr int kCrop = 96;
     static constexpr int kMaxCrops = 4;
+    static constexpr int kStage3C = 128;
+    static constexpr int kStage3Hw = 12;
     static constexpr size_t kHeader = 64;
     static constexpr size_t kCropsOff = 4096;
     static constexpr size_t kCropBytes = kCrop * kCrop;   // u8 gray [0..255]
     static constexpr size_t kOutsOff = kCropsOff + kMaxCrops * kCropBytes;
 
-    NpuCropEncoder(std::string dir, std::shared_ptr<CropEncoder> fallback);
+    NpuCropEncoder(std::string dir, std::shared_ptr<CropEncoder> fallback,
+                   std::string stage4_path = "", int stage4_threads = 2);
     ~NpuCropEncoder() override;
 
-    std::string backend_name() const override { return connected() ? "npu-hmx" : fallback_->backend_name(); }
+    std::string backend_name() const override {
+        return connected() ? (stage4_needed_ ? "npu-hmx-s3" : "npu-hmx") : fallback_->backend_name();
+    }
     int feat_channels() const override { return fallback_->feat_channels(); }
     int feat_hw() const override { return fallback_->feat_hw(); }
     bool encode(const float* crops, int n_crops, std::vector<float>& out_feats, std::string& error) override;
@@ -74,6 +82,7 @@ public:
     std::string status_summary() const override;
 
     bool connected() const { return sock_ >= 0; }
+    bool stage3_mode() const { return connected() && stage4_needed_; }
     int npu_calls() const { return npu_calls_; }
     int cpu_fallbacks() const { return cpu_fallbacks_; }
     const std::string& last_error() const { return last_err_; }
@@ -84,6 +93,10 @@ private:
 
     std::string dir_;
     std::shared_ptr<CropEncoder> fallback_;
+    OrtSession stage4_;
+    bool stage4_loaded_ = false;
+    bool stage4_needed_ = false;
+    std::string stage4_label_;
     int sock_ = -1;
     uint8_t* shm_ = nullptr;
     size_t shm_bytes_ = 0;
@@ -92,6 +105,7 @@ private:
     int npu_calls_ = 0;
     int cpu_fallbacks_ = 0;
     double npu_ms_sum_ = 0.0;
+    double stage4_ms_sum_ = 0.0;
     std::string last_err_;
 };
 
