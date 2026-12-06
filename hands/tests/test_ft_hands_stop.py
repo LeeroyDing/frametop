@@ -22,6 +22,7 @@ class FtHandsStop(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ft-hands-stop-"))
         self.procs = []
         shutil.copy(pathlib.Path(sys.executable).resolve(), self.tmp / "ft-hands")
+        shutil.copy(pathlib.Path(sys.executable).resolve(), self.tmp / "ft-hands-ume")
         (self.tmp / "exe").symlink_to("ft-hands")
         (self.tmp / "ft-other").symlink_to(pathlib.Path(sys.executable).resolve())
 
@@ -60,7 +61,7 @@ class FtHandsStop(unittest.TestCase):
         return p.poll() is None
 
     def test_it_stops_its_own_and_leaves_the_others(self):
-        for name in ("ft-hands", "exe"):   # on the host, and in the container
+        for name in ("ft-hands", "ft-hands-ume", "exe"):   # on the host, experimental UmeFrame, and in the container
             with self.subTest(name):
                 f = self.tmp / "hands.pid"
                 mine = self.start(name, ("--pidfile", f))
