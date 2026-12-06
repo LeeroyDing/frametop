@@ -1,24 +1,22 @@
 """ume_serve.py: UmeTrack split crop-encoder daemon speaking the UME1 protocol (ft-npud-ume.sock).
 
-Runs UmeTrack Stages 0-3 (408.4M MACs = 84.3% of the 96x96 encoder) on Steam Frame's Hexagon v75
-HMX FP16 resident kernel (spikes/hmx/link/teacher_link.bin, zero DSP kernel changes) and finishes
-Stage 4 + 1x1 projection ([N, 128, 12, 12] -> [N, 72, 6, 6], 76.2M MACs = 15.7%) on CPU via
-batched BLAS SGEMM (probe/ume_plan.py).
+Runs UmeTrack Stages 0-3 (408.7M / 484.9M MACs = 84.3% of the 96x96 encoder) on Steam Frame's
+Hexagon v75 HMX FP16 resident kernel (spikes/hmx/link/teacher_link.bin, zero DSP kernel changes).
+
+Output modes (--mode):
+  stage3 (default)  Returns [N, 128, 12, 12] float32 Stage-3 features directly (zero Python Stage 4
+                    compute; early-answer publishes before DSP acknowledge so C++ ORT in ft-hands-ume
+                    finishes Stage 4 + 1x1 projection in ~0.8 ms 1-hand / ~1.5 ms 2-hand in parallel).
+  full              Finishes Stage 4 + 1x1 projection in Python numpy and returns [N, 72, 6, 6].
 
 Client contract (matches hands/umeframe/backends/umetrack/crop_encoder.cpp NpuCropEncoder):
   socket    <dir>/ft-npud-ume.sock, AF_UNIX SOCK_SEQPACKET, mode 0600, peer-UID verified.
             On connect: 1 byte HELLO (0x01) + sealed memfd via SCM_RIGHTS, or BUSY (0x02).
   memory    sealed memfd (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL):
-              0..4095       header: <4I3fI (magic "UME1", 72, 6, 4, dsp_ms, stage4_ms, total_ms, frames)
+              0..4095       header: <4I3fI (magic "UME1", C, HW, 4, dsp_ms, stage4_ms, total_ms, frames)
               4096..40959   4 crop slots of 96x96 uint8 (0..255)
-              40960..       4 output feature slots of 72x6x6 float32 (10,368 bytes each)
+              40960..       4 output slots of C*HW*HW float32 (stage3: 73,728 B/crop; full: 10,368 B/crop)
   request   1 byte n in 1..4; reply 1 byte OK (0x00) once outputs are written, or BAD (0x01).
-
-Modes:
-  --host-ref   Run the exact FP16 HMX host reference + Stage 4 CPU head without /dev/cdsp or root
-               (for offline integration tests and C++ NpuCropEncoder round-trip verification).
-  (default)    Root on Steam Frame: opens /dev/cdsp through framenpu's teacher-link lifecycle
-               (lease, refusal record, arena save/restore, seal, HMX power hold, self-test).
 """
 import argparse
 import ctypes
@@ -54,7 +52,12 @@ MAX_CROPS = 4
 CROP_BYTES = UP.CROP_SIZE * UP.CROP_SIZE  # 9216
 CROPS_OFF = 4096
 OUTS_OFF = CROPS_OFF + MAX_CROPS * CROP_BYTES  # 40960
-OUT_FLOATS = UP.FEAT_CHANNELS * UP.FEAT_HW * UP.FEAT_HW  # 2592
+
+STAGE3_CHANNELS, STAGE3_HW = 128, 12
+FULL_CHANNELS, FULL_HW = UP.FEAT_CHANNELS, UP.FEAT_HW  # 72, 6
+
+# Legacy full-mode constants kept for existing callers/tests.
+OUT_FLOATS = FULL_CHANNELS * FULL_HW * FULL_HW  # 2592
 OUT_BYTES = OUT_FLOATS * 4  # 10368
 SHM_BYTES = (OUTS_OFF + MAX_CROPS * OUT_BYTES + 4095) // 4096 * 4096
 
@@ -65,6 +68,19 @@ SELFTEST_STAGE3_MAX = 0.05  # FP16 HMX vs FP16 host ref bound (accumulation orde
 SELFTEST_FEATS_MAX = 0.05
 
 
+def mode_dims(mode):
+    if mode == 'stage3':
+        return STAGE3_CHANNELS, STAGE3_HW
+    if mode == 'full':
+        return FULL_CHANNELS, FULL_HW
+    raise ValueError(f'unknown mode: {mode!r}')
+
+
+def shm_bytes_for(channels, hw):
+    out_bytes = channels * hw * hw * 4
+    return (OUTS_OFF + MAX_CROPS * out_bytes + 4095) // 4096 * 4096
+
+
 class Stop(Exception):
     pass
 
@@ -72,16 +88,19 @@ class Stop(Exception):
 class UmeMemory:
     """Sealed memfd holding header, 4 u8 crop slots, and 4 f32 feature slots."""
 
-    def __init__(self, size=SHM_BYTES):
-        self.size = size
+    def __init__(self, channels=STAGE3_CHANNELS, hw=STAGE3_HW, size=None):
+        self.channels = int(channels)
+        self.hw = int(hw)
+        self.out_bytes = self.channels * self.hw * self.hw * 4
+        self.size = shm_bytes_for(self.channels, self.hw) if size is None else int(size)
         self.fd = os.memfd_create('ft-npud-ume', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-        os.ftruncate(self.fd, size)
+        os.ftruncate(self.fd, self.size)
         fcntl.fcntl(self.fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
-        self.map = mmap.mmap(self.fd, size)
+        self.map = mmap.mmap(self.fd, self.size)
         self.write_header(0.0, 0.0, 0.0, 0)
 
     def write_header(self, dsp_ms, stage4_ms, total_ms, frames):
-        HDR.pack_into(self.map, 0, MAGIC, UP.FEAT_CHANNELS, UP.FEAT_HW, MAX_CROPS,
+        HDR.pack_into(self.map, 0, MAGIC, self.channels, self.hw, MAX_CROPS,
                       float(dsp_ms), float(stage4_ms), float(total_ms), int(frames))
 
     def close(self):
@@ -184,31 +203,41 @@ class UmeServer:
 
 
 class HostBackend:
-    """Offline host-reference backend (validates HMX plan at init; runs FP16 ref + Stage 4 SGEMM)."""
+    """Offline host-reference backend (validates HMX plan at init; runs FP16 ref + optional Stage 4)."""
 
-    def __init__(self, model, chunk=4):
+    def __init__(self, model, chunk=4, mode='stage3'):
         self.model = model
+        self.mode = mode
+        self.channels, self.hw = mode_dims(mode)
         self.mp = UP.plan(model, batch=chunk)
 
-    def encode(self, crops_u8):
+    def encode(self, crops_u8, done=None):
         t0 = time.perf_counter()
         s3 = np.stack([UP.reference_stage0_3(self.model, c.astype(np.float32) / 255.0) for c in crops_u8], axis=0)
         t1 = time.perf_counter()
-        feats = self.model.stage4(s3)
-        t2 = time.perf_counter()
-        return feats, (t1 - t0) * 1e3, (t2 - t1) * 1e3
+        if self.mode == 'stage3':
+            out, s4_ms = s3, 0.0
+        else:
+            out = self.model.stage4(s3)
+            s4_ms = (time.perf_counter() - t1) * 1e3
+        dsp_ms = (t1 - t0) * 1e3
+        if done is not None:
+            done(out, dsp_ms, s4_ms)
+        return out, dsp_ms, s4_ms
 
 
 class DeviceBackend:
     """Real Hexagon v75 HMX backend using Frametop's shipped spikes/hmx/link/teacher_link.bin."""
 
-    def __init__(self, model, mp, runner, chunk):
+    def __init__(self, model, mp, runner, chunk, mode='stage3'):
         import v30a_layout as L
         from framenpu import _mercury_common as C
         self.model = model
         self.mp = mp
         self.runner = runner
         self.chunk = chunk
+        self.mode = mode
+        self.channels, self.hw = mode_dims(mode)
         self.L = L
         self.stem_at = [mp.crop(k).where[UP.STEM_COLS] for k in range(chunk)]
         self.final_at = [mp.crop(k).where[mp.final] for k in range(chunk)]
@@ -216,7 +245,7 @@ class DeviceBackend:
         self.fc = mp.shape[mp.final][0]
         self.final_nbytes = (self.fc // 2) * self.fg.nj * 128
 
-        # Precomputed scatter/gather tables (like probe/host_fast.py): cuts host stage+read to ~0.34 ms/crop.
+        # Precomputed scatter/gather tables (like probe/host_fast.py): ~0.34 ms/crop total host I/O.
         self._lut = (np.arange(256, dtype=np.float32) * (1.0 / 255.0)).astype('<f2').view('<u2')
         g_in = mp.grid(UP.STEM_COLS)
         idx_in, _ = C._grid_index(g_in.w, g_in.h)
@@ -246,36 +275,60 @@ class DeviceBackend:
         a = self.stem_at[k]
         mem[a: a + len(b)] = b
 
-    def _stage3_dsp(self, crops_u8, check_stray=False):
+    def _read_chunk(self, mem, s3, at, m, meta, check_stray):
+        if meta['overflow_lanes']:
+            raise ValueError('FP16 overflow in %d lanes' % meta['overflow_lanes'])
+        for k in range(m):
+            a = self.final_at[k]
+            raw = bytes(mem[a: a + self.final_nbytes])
+            if check_stray:
+                got, stray = self.L.read_compact(self.mp.crop(k), lambda _off, _sz, r=raw: r, self.mp.final)
+                if stray:
+                    raise ValueError('crop %d: %d stray padding halves' % (at + k, stray))
+                s3[at + k] = got.astype(np.float32)
+            else:
+                s3[at + k] = np.frombuffer(raw, '<f2')[self._ridx]
+
+    def _stage3_dsp(self, crops_u8, check_stray=False, on_last=None):
         mem = self.runner.mem
         n = len(crops_u8)
         s3 = np.empty((n, self.fc, self.fg.h, self.fg.w), np.float32)
-        dsp_ms = 0.0
+        dsp_ms = [0.0]
         for at in range(0, n, self.chunk):
             m = min(self.chunk, n - at)
             for k in range(m):
                 self._stage_crop(mem, k, crops_u8[at + k])
-            meta = self.runner.run(self.mp, m)
-            if meta['overflow_lanes']:
-                raise ValueError('FP16 overflow in %d lanes' % meta['overflow_lanes'])
-            dsp_ms += meta['wrapper_ms']
-            for k in range(m):
-                a = self.final_at[k]
-                raw = bytes(mem[a: a + self.final_nbytes])
-                if check_stray:
-                    got, stray = self.L.read_compact(self.mp.crop(k), lambda _off, _sz, r=raw: r, self.mp.final)
-                    if stray:
-                        raise ValueError('crop %d: %d stray padding halves' % (at + k, stray))
-                    s3[at + k] = got.astype(np.float32)
-                else:
-                    s3[at + k] = np.frombuffer(raw, '<f2')[self._ridx]
-        return s3, dsp_ms
+            last = (at + m == n)
+            got = []
 
-    def encode(self, crops_u8):
+            def ready(meta, at=at, m=m):
+                self._read_chunk(mem, s3, at, m, meta, check_stray)
+                dsp_ms[0] += meta['wrapper_ms']
+                got.append(True)
+                if on_last is not None:
+                    on_last(s3, dsp_ms[0])
+
+            meta = self.runner.run(self.mp, m, ready if (last and on_last is not None) else None)
+            if not (last and on_last is not None):
+                self._read_chunk(mem, s3, at, m, meta, check_stray)
+                dsp_ms[0] += meta['wrapper_ms']
+            elif not got:
+                raise ValueError('DSP job finished without early answer')
+        return s3, dsp_ms[0]
+
+    def encode(self, crops_u8, done=None):
+        if self.mode == 'stage3':
+            # Early answer fires inside completion validator before DSP acknowledge,
+            # letting C++ ORT Stage 4 overlap with DSP ack (~0.8 ms saved per frame).
+            on_last = (lambda s3, dsp: done(s3, dsp, 0.0)) if done is not None else None
+            s3, dsp_ms = self._stage3_dsp(crops_u8, check_stray=False, on_last=on_last)
+            return s3, dsp_ms, 0.0
         s3, dsp_ms = self._stage3_dsp(crops_u8, check_stray=False)
         t0 = time.perf_counter()
         feats = self.model.stage4(s3)
         stage4_ms = (time.perf_counter() - t0) * 1e3
+        if done is not None:
+            done(feats, dsp_ms, stage4_ms)
         return feats, dsp_ms, stage4_ms
 
     def selftest(self):
@@ -291,12 +344,13 @@ class DeviceBackend:
             got, _ = self._stage3_dsp(crops[:n], check_stray=False)
             if not np.array_equal(got.view(np.uint32), alone_s3[:n].view(np.uint32)):
                 raise SystemExit(f'self-test: {n}-crop replay differs from single crops')
-        feats_dsp, dsp_ms, s4_ms = self.encode(crops[:2])
+        s3_2, dsp_ms = self._stage3_dsp(crops[:2], check_stray=False)
+        feats_dsp = self.model.stage4(s3_2)
         feats_ref = UP.reference_full(self.model, crops[:2])
         err_f = float(np.abs(feats_dsp - feats_ref).max())
         if err_f > SELFTEST_FEATS_MAX:
             raise SystemExit(f'self-test: 2-crop feats max diff {err_f:.4f} > {SELFTEST_FEATS_MAX}')
-        return {'stage3_max': err_s3, 'feats_max': err_f, 'dsp_2crop_ms': dsp_ms, 'stage4_2crop_ms': s4_ms}
+        return {'stage3_max': err_s3, 'feats_max': err_f, 'dsp_2crop_ms': dsp_ms}
 
 
 class UmeService:
@@ -350,19 +404,24 @@ class UmeService:
             ).reshape(UP.CROP_SIZE, UP.CROP_SIZE).copy()
             for k in range(n)
         ]
+        answer = {}
+
+        def done(out, dsp_ms, s4_ms):
+            raw = np.ascontiguousarray(out, np.float32).tobytes()
+            self.memory.map[OUTS_OFF: OUTS_OFF + len(raw)] = raw
+            self.stats['frames'] += 1
+            total_ms = (time.perf_counter() - t0) * 1e3
+            self.memory.write_header(dsp_ms, s4_ms, total_ms, self.stats['frames'])
+            answer['sent'] = self.server.reply(OK)
+
         try:
-            feats, dsp_ms, s4_ms = self.backend.encode(crops)
+            self.backend.encode(crops, done=done)
         except ValueError as e:
             self.stats['errors'] += 1
             self.log(f'request refused: {e}')
-            self.server.reply(BAD)
+            if 'sent' not in answer:
+                self.server.reply(BAD)
             return True
-        raw = np.ascontiguousarray(feats, np.float32).tobytes()
-        self.memory.map[OUTS_OFF: OUTS_OFF + len(raw)] = raw
-        self.stats['frames'] += 1
-        total_ms = (time.perf_counter() - t0) * 1e3
-        self.memory.write_header(dsp_ms, s4_ms, total_ms, self.stats['frames'])
-        self.server.reply(OK)
         return True
 
     def serve(self):
@@ -389,8 +448,9 @@ def _serve_device(a, model, log):
     chunk = record.get('max_crops', V.CHUNK)
     mp = UP.plan(model, batch=chunk)
     s = UP.summary(model, mp)
-    log(f'umetrack HMX: {s["descriptors"]} descs, VTCM {s["vtcm_pct"]}%, resident {s["resident_pct"]}%, '
-        f'NPU {s["npu_mac_share_pct"]}% MACs, chunk {chunk}')
+    ch, hw = mode_dims(a.mode)
+    log(f'umetrack HMX ({a.mode}, {ch}x{hw}x{hw}): {s["descriptors"]} descs, VTCM {s["vtcm_pct"]}%, '
+        f'resident {s["resident_pct"]}%, NPU {s["npu_mac_share_pct"]}% MACs, chunk {chunk}')
 
     if a.require_root_owned:
         extra = [V.LINK / n for n in V.LINK_FILES] + ([a.graph] if a.graph else [])
@@ -407,7 +467,7 @@ def _serve_device(a, model, log):
     except DeviceBusy:
         raise SystemExit(f'ume_serve: another process holds the NPU; {sock_path} untouched')
 
-    memory = UmeMemory()
+    memory = UmeMemory(channels=ch, hw=hw)
     server = None
     svc = None
     try:
@@ -435,15 +495,15 @@ def _serve_device(a, model, log):
                         runner.seal()
                         runner.held_power = dev._hold_power()
                         log('image sealed, power held: self-test')
-                        backend = DeviceBackend(model, mp, runner, chunk)
+                        backend = DeviceBackend(model, mp, runner, chunk, mode=a.mode)
                         errs = backend.selftest()
-                        log('self-test ok: ' + ', '.join(f'{k}={v:.4f}' for k, v in errs.items()))
                         if not os.environ.get('NPUD_NOPACE'):
                             runner.pace = Pace(dev._transport)
                             dev._transport.wait = runner.pace.wait
                         svc = UmeService(server, memory, backend, log)
                         svc.install_signals()
-                        log(f'serving {sock_path}')
+                        log('self-test ok (%s); serving %s' % (
+                            ', '.join(f'{k}={v:.4f}' for k, v in errs.items()), sock_path))
                         svc.serve()
                     except RecoveryRequired:
                         unsafe = True
@@ -490,6 +550,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--graph', type=Path, help='umetrack_hmx.npz (or umetrack_enc.onnx)')
     ap.add_argument('--synthetic', action='store_true', help='serve synthetic weights (for testing)')
+    ap.add_argument('--mode', choices=('stage3', 'full'), default='stage3',
+                    help='stage3 returns 128x12x12 for C++ ORT Stage 4 (default, fastest); full returns 72x6x6')
     ap.add_argument('--host-ref', action='store_true', help='run FP16 host reference (no /dev/cdsp or root)')
     ap.add_argument('--uid', type=int, default=os.getuid())
     ap.add_argument('--dir', type=Path, default=Path('/run/ft-npud'))
@@ -503,13 +565,14 @@ def main():
     model = UP.graph(weights)
 
     if a.host_ref:
+        ch, hw = mode_dims(a.mode)
         a.dir.mkdir(parents=True, exist_ok=True)
-        memory = UmeMemory()
+        memory = UmeMemory(channels=ch, hw=hw)
         server = UmeServer(a.dir / 'ft-npud-ume.sock', a.uid, memory, chown_socket=False)
-        backend = HostBackend(model, chunk=MAX_CROPS)
+        backend = HostBackend(model, chunk=MAX_CROPS, mode=a.mode)
         svc = UmeService(server, memory, backend, log)
         svc.install_signals()
-        log(f'host-ref serving {server.path}')
+        log(f'host-ref ({a.mode}, {ch}x{hw}x{hw}); serving {server.path}')
         try:
             svc.serve()
         except Stop:

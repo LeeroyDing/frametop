@@ -34,7 +34,9 @@ KEY = "HANDS_NPU"
 CONF_PATH = handsmode.CONF_PATH
 DEFAULT_DIR = "/run/ft-npud"   # kNpuDefaultDir in hands/track/npuserver.h
 HEADS = "ft-npud.heads"
+UME_SOCK = "ft-npud-ume.sock"
 UNIT = "/etc/systemd/system/ft-npud.service"   # npu/root.sh installs it
+UME_UNIT = "/etc/systemd/system/ft-npud-ume.service"
 ROOTS = ("", "/run/host")      # the host's / from the host, and from the container
 
 
@@ -49,17 +51,19 @@ def folder(value):
     return value if value.startswith("/") else ""
 
 
-def service_there(where=DEFAULT_DIR, roots=None):
-    """Whether ft-npud runs with its folder at WHERE: its heads file, as ft-hands looks for it
-    (under each of ROOTS, or the roots given)."""
+def service_there(where=DEFAULT_DIR, roots=None, ume=False):
+    """Whether ft-npud runs with its folder at WHERE: its heads file (or ft-npud-ume.sock for
+    HANDS_MODEL=leeroy-exp), under each of ROOTS or the roots given."""
     roots = ROOTS if roots is None else roots
-    return any(os.path.lexists(root + where + "/" + HEADS) for root in roots)
+    probe = UME_SOCK if ume else HEADS
+    return any(os.path.lexists(root + where + "/" + probe) for root in roots)
 
 
-def service_installed(roots=None):
+def service_installed(roots=None, ume=False):
     """Whether ft-npud's unit is installed (npu/install.sh), under each of ROOTS or the roots given."""
     roots = ROOTS if roots is None else roots
-    return any(os.path.lexists(root + UNIT) for root in roots)
+    unit = UME_UNIT if ume else UNIT
+    return any(os.path.lexists(root + unit) for root in roots)
 
 
 def state(conf=None, conf_path=CONF_PATH, roots=None):
@@ -67,13 +71,18 @@ def state(conf=None, conf_path=CONF_PATH, roots=None):
     runs}. Reads only."""
     conf = ft_conf.read(conf_path) if conf is None else conf
     where = folder(conf.get(KEY, ""))
-    available = service_there(where or DEFAULT_DIR, roots)
+    ume = conf.get("HANDS_MODEL", "") == "leeroy-exp"
+    available = service_there(where or DEFAULT_DIR, roots, ume=ume)
     note = ""
     if where and not available:
-        if where == DEFAULT_DIR and not service_installed(roots):
-            note = ("NPU hand tracking isn't installed, so hand tracking uses the CPU. It's recommended: "
-                    "install it with npu/install.sh in a terminal (it needs your password), or with the "
-                    "Frametop Installer. Hand tracking switches to the NPU by itself once it runs.")
+        if where == DEFAULT_DIR and not service_installed(roots, ume=ume):
+            if ume:
+                note = ("The UmeTrack NPU service isn't installed, so Leeroy's experimental uses CPU INT8. "
+                        "Install it with npu/ume-npu.sh install && npu/ume-npu.sh use-ume.")
+            else:
+                note = ("NPU hand tracking isn't installed, so hand tracking uses the CPU. It's recommended: "
+                        "install it with npu/install.sh in a terminal (it needs your password), or with the "
+                        "Frametop Installer. Hand tracking switches to the NPU by itself once it runs.")
         else:
             note = ("The NPU service isn't running on this headset, so hand tracking uses the CPU. "
                     "It switches to the NPU by itself once the service runs.")
