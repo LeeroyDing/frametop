@@ -2280,6 +2280,11 @@ class Backend(QObject):
                                 "when hand tracking next starts online (hands/models.sh).")
             elif here != v["latest"]:
                 note = note or f"This install still has {here}: {v['latest']} comes when hand tracking next starts."
+        elif kind == "hands" and choice == "leeroy-exp" and not model_catalog.ume_models_ready(conf):
+            note = note or (
+                f"Local UmeFrame models are not staged yet in {model_catalog.ume_models_dir(conf)}: "
+                "ft-hands falls back to Frametop's default model until you copy them there."
+            )
         elif kind == "eyes" and choice == "latest":
             running = v["resolved"]["name"] or "classic"
             if not v["resolved"]["folder"]:
