@@ -258,7 +258,8 @@ def items(root, env=os.environ):
         P("umeframe-bridge-test", "hands/umeframe/tests/bridge_test.cpp", "hands/umeframe/bridge.cpp",
           "hands/umeframe/backends/mediapipe/hand_fusion.cpp", "hands/umeframe/backends/umetrack/ume_geometry.cpp",
           "hands/umeframe/common/config.cpp", "hands/umeframe/common/json.cpp",
-          "hands/umeframe/gestures/gestures.cpp", flags=ASAN_NUP, cflags="-Ihands/umeframe"),
+          "hands/umeframe/gestures/gestures.cpp", "hands/umeframe/output/packet.cpp",
+          flags=ASAN_NUP, cflags="-Ihands/umeframe"),
     ]
     # ft-powerd itself has no test (its standby rules do: power/standby-test.cpp); it talks to
     # SteamVR and the display, so it's only compiled, against the pinned OpenVR header
