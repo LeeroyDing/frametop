@@ -204,6 +204,7 @@ class DeviceBackend:
 
     def __init__(self, model, mp, runner, chunk):
         import v30a_layout as L
+        from framenpu import _mercury_common as C
         self.model = model
         self.mp = mp
         self.runner = runner
@@ -215,7 +216,37 @@ class DeviceBackend:
         self.fc = mp.shape[mp.final][0]
         self.final_nbytes = (self.fc // 2) * self.fg.nj * 128
 
-    def _stage3_dsp(self, crops_u8):
+        # Precomputed scatter/gather tables (like probe/host_fast.py): cuts host stage+read to ~0.34 ms/crop.
+        self._lut = (np.arange(256, dtype=np.float32) * (1.0 / 255.0)).astype('<f2').view('<u2')
+        g_in = mp.grid(UP.STEM_COLS)
+        idx_in, _ = C._grid_index(g_in.w, g_in.h)
+        ch9 = np.arange(9)[:, None]
+        p = np.arange(UP.CROP_SIZE * UP.CROP_SIZE)[None, :]
+        y, x = p // UP.CROP_SIZE, p % UP.CROP_SIZE
+        self._src_in = ((y + ch9 // 3) * (UP.CROP_SIZE + 2) + (x + ch9 % 3)).reshape(-1)
+        self._dst_in = (((ch9 // 2) * g_in.nbin * 32 + idx_in[p]) * 2 + ch9 % 2).reshape(-1)
+        self._pad_buf = np.zeros((UP.CROP_SIZE + 2, UP.CROP_SIZE + 2), '<u2')
+        self._in_buf = np.zeros(5 * g_in.nbin * 64, '<u2')
+
+        self._nraw = (self.fc // 2) * self.fg.nj * 64
+        codes = np.arange(self._nraw)
+        lo = self._through(codes % 1024 + 1)
+        hi = self._through(codes // 1024 + 1)
+        self._ridx = ((lo - 1) + 1024 * (hi - 1)).astype(np.intp)
+
+    def _through(self, values):
+        raw = values.astype('<f2').tobytes()
+        got, _ = self.L.read_compact(self.mp.crop(0), lambda _at, n: raw[:n], self.mp.final)
+        return np.rint(got).astype(np.int64)
+
+    def _stage_crop(self, mem, k, crop_u8):
+        self._pad_buf[1:-1, 1:-1] = self._lut[crop_u8]
+        self._in_buf[self._dst_in] = self._pad_buf.reshape(-1)[self._src_in]
+        b = self._in_buf.tobytes()
+        a = self.stem_at[k]
+        mem[a: a + len(b)] = b
+
+    def _stage3_dsp(self, crops_u8, check_stray=False):
         mem = self.runner.mem
         n = len(crops_u8)
         s3 = np.empty((n, self.fc, self.fg.h, self.fg.w), np.float32)
@@ -223,10 +254,7 @@ class DeviceBackend:
         for at in range(0, n, self.chunk):
             m = min(self.chunk, n - at)
             for k in range(m):
-                cols = UP.stem_columns(crops_u8[at + k].astype(np.float32) / 255.0)
-                self.L.stage_inputs(self.mp.crop(k),
-                                    lambda off, data: mem.__setitem__(slice(off, off + len(data)), data),
-                                    {UP.STEM_COLS: cols})
+                self._stage_crop(mem, k, crops_u8[at + k])
             meta = self.runner.run(self.mp, m)
             if meta['overflow_lanes']:
                 raise ValueError('FP16 overflow in %d lanes' % meta['overflow_lanes'])
@@ -234,14 +262,17 @@ class DeviceBackend:
             for k in range(m):
                 a = self.final_at[k]
                 raw = bytes(mem[a: a + self.final_nbytes])
-                got, stray = self.L.read_compact(self.mp.crop(k), lambda _off, _sz, r=raw: r, self.mp.final)
-                if stray:
-                    raise ValueError('crop %d: %d stray padding halves' % (at + k, stray))
-                s3[at + k] = got.astype(np.float32)
+                if check_stray:
+                    got, stray = self.L.read_compact(self.mp.crop(k), lambda _off, _sz, r=raw: r, self.mp.final)
+                    if stray:
+                        raise ValueError('crop %d: %d stray padding halves' % (at + k, stray))
+                    s3[at + k] = got.astype(np.float32)
+                else:
+                    s3[at + k] = np.frombuffer(raw, '<f2')[self._ridx]
         return s3, dsp_ms
 
     def encode(self, crops_u8):
-        s3, dsp_ms = self._stage3_dsp(crops_u8)
+        s3, dsp_ms = self._stage3_dsp(crops_u8, check_stray=False)
         t0 = time.perf_counter()
         feats = self.model.stage4(s3)
         stage4_ms = (time.perf_counter() - t0) * 1e3
@@ -250,14 +281,14 @@ class DeviceBackend:
     def selftest(self):
         rng = np.random.default_rng(5)
         crops = list(rng.integers(0, 256, (4, UP.CROP_SIZE, UP.CROP_SIZE), dtype=np.uint8))
-        alone_s3, _ = zip(*[self._stage3_dsp([c]) for c in crops])
+        alone_s3, _ = zip(*[self._stage3_dsp([c], check_stray=True) for c in crops])
         alone_s3 = np.concatenate(alone_s3, axis=0)
         ref0 = UP.reference_stage0_3(self.model, crops[0].astype(np.float32) / 255.0)
         err_s3 = float(np.abs(alone_s3[0] - ref0).max())
         if err_s3 > SELFTEST_STAGE3_MAX:
             raise SystemExit(f'self-test: crop 0 stage3 max diff {err_s3:.4f} > {SELFTEST_STAGE3_MAX}')
         for n in (4, 3, 2, 1):
-            got, _ = self._stage3_dsp(crops[:n])
+            got, _ = self._stage3_dsp(crops[:n], check_stray=False)
             if not np.array_equal(got.view(np.uint32), alone_s3[:n].view(np.uint32)):
                 raise SystemExit(f'self-test: {n}-crop replay differs from single crops')
         feats_dsp, dsp_ms, s4_ms = self.encode(crops[:2])
@@ -397,12 +428,13 @@ def _serve_device(a, model, log):
             audits = {'restored_jobs': 0, 'restored_hmx_jobs': 0}
             try:
                 with audited_device(power, audits)(dispatch='direct') as dev:
-                    runner = Runner(dev, loader, image)
+                    runner = Runner(dev, dev._transport.memory, loader, image)
                     runner.mem[C.WIN_LO: C.WIN_HI_WIDE] = bytes(C.WIN_HI_WIDE - C.WIN_LO)
-                    runner.stage(mp)
+                    runner.install(mp)
                     try:
                         runner.seal()
-                        runner.hold_power()
+                        runner.held_power = dev._hold_power()
+                        log('image sealed, power held: self-test')
                         backend = DeviceBackend(model, mp, runner, chunk)
                         errs = backend.selftest()
                         log('self-test ok: ' + ', '.join(f'{k}={v:.4f}' for k, v in errs.items()))
@@ -419,7 +451,12 @@ def _serve_device(a, model, log):
                     except Stop:
                         log('stopping')
                     finally:
-                        runner.release_power(unsafe or dev._transport.poisoned)
+                        if runner.held_power is not None:
+                            held, runner.held_power = runner.held_power, None
+                            if unsafe or dev._transport.poisoned:
+                                held.abandon()
+                            else:
+                                dev._release_power(held)
                         if runner.sealed:
                             retired = False
                             if not unsafe and not dev._transport.poisoned:
