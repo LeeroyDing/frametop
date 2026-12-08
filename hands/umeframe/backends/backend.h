@@ -43,6 +43,9 @@ struct BackendInput {
     // hand holding it, often labeled as the other side.
     uint8_t controller_valid = 0;
     Vec3 controller[2]{};
+    // Optional head-frame palm centers of hands already confidently tracked by an outer tracker
+    // (e.g. UmeTrack), so a finder backend can skip palm candidates overlapping them.
+    std::vector<Vec3> ignore_hands;
 };
 
 struct BackendOutput {
