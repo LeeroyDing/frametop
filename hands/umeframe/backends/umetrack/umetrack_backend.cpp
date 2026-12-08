@@ -176,10 +176,10 @@ public:
         // 0 = no MediaPipe presence checks. Meta's model scores hand existence itself, so no checks by default.
         check_every_ = std::max(0, cfg.get_int("umetrack_check_every", meta ? 0 : 4));
         existence_min_ = static_cast<float>(cfg.get_double("umetrack_existence_min", 0.5));  // Meta's gate
-        search_interval_ms_ = cfg.get_double("umetrack_search_interval_ms", 1000);
-        // Right after a hand is found the other one is usually coming up too: search faster for a few seconds.
+        search_interval_ms_ = cfg.get_double("umetrack_search_interval_ms", 250);
+        // Right after a hand is found or dropped, search faster for a few seconds so a second hand or re-entry snaps in.
         after_find_s_ = cfg.get_double("umetrack_search_after_find_s", 3);
-        after_find_ms_ = cfg.get_double("umetrack_search_after_find_ms", 250);
+        after_find_ms_ = cfg.get_double("umetrack_search_after_find_ms", 125);
         // Idle (power): no hand seen for idle_search_after_s -> search only every idle_search_ms (0 = keep searching
         // back to back). A hand coming back is then found within about idle_search_ms plus one search.
         // Half-rate when steady (power, off by default): a hand that is sure, slow (< umetrack_half_rate_speed m/s)
@@ -393,6 +393,10 @@ public:
         // itself. Its own every-3rd-frame detection while it follows a hand meant one look per camera about every
         // 6 s with one hand up (the slow second hand, 2026-11-25): look on every call.
         fcfg.set("mediapipe_detect_every_n_when_tracking", "1");
+        // Finder is invoked sparsely only to discover missing hands: don't retain stale per-camera tracks across
+        // gaps, and search both SLAM cameras in parallel by default so 4-turn coverage takes <1 s instead of ~8 s.
+        fcfg.set("mediapipe_stateless_finder", "1");
+        if (!cfg.has("mediapipe_detect_cameras_per_frame")) fcfg.set("mediapipe_detect_cameras_per_frame", "2");
         // Its false-find memory (5 s) kept skipping a hand rejected while half in view (404 skips in two of Minty's
         // logs). Off here, as in Meta's runtime and as UmeTrack's own was on 2026-11-24 (rest spots cover non-hands);
         // umetrack_finder_false_find_s turns it back on (configs copied from older examples set the MediaPipe key).
@@ -430,7 +434,9 @@ public:
         if (size_job_.valid()) size_job_.wait();
     }
 
-    bool idle() const override { return !tracks_[0].active && !tracks_[1].active && !bg_.valid() && finder_->idle(); }
+    bool idle() const override {
+        return !tracks_[0].active && !tracks_[1].active && (idle_logged_ || !bg_.valid()) && finder_->idle();
+    }
 
     BackendOutput process(const BackendInput& in) override {
         if (in.paused != paused_) {
@@ -794,9 +800,12 @@ private:
         return out;
     }
 
+    // Check wrist-to-middle-knuckle (rigid palm bone) instead of wrist-to-fingertip minimum so tight fists stay valid,
+    // and allow z up to +0.18 m so hands resting near the lap/sides do not trigger false drops.
     static bool plausible(const std::array<Vec3, kMpJoints>& j) {
+        float palm = distance(j[0], j[9]);
         float span = distance(j[0], j[12]);
-        return j[0].z < 0.10f && length(j[0]) < 1.1f && span > 0.06f && span < 0.30f;
+        return j[0].z < 0.18f && length(j[0]) < 1.1f && palm > 0.045f && palm < 0.16f && span < 0.30f;
     }
 
     struct BgJob {
@@ -913,6 +922,24 @@ private:
                 bool failing = t.misses >= 2;  // two of MediaPipe's checks in a row (a fist or palm can fail one)
                 if (failing && distance(center_of(t.mp), center_of(mp)) > strayed_m_) strayed = replace = true;
             }
+            std::vector<SourceCamera> wc = world_cams(job->world_from_head);
+            Vec3 fc = center_of(mp);
+            // MediaPipe's monochrome IR handedness score often flips when the tracked hand is masked out:
+            // if the reported side is already tracked elsewhere and the other side is free on the expected
+            // anatomical side, assign it to the free side instead of dropping it.
+            if (tracks_[side].active && !replace) {
+                int other = 1 - side;
+                if (!tracks_[other].active && !(paused_ & (1 << other))) {
+                    bool dup = distance(tracks_[side].mp[0], mp[0]) < 0.10f ||
+                               same_spot(fc, center_of(tracks_[side].mp), wc);
+                    Vec3 trk_head = to_head(tracks_[side].mp)[0];
+                    bool fits = other == 1 ? mp_head[0].x > trk_head.x - 0.05f : mp_head[0].x < trk_head.x + 0.05f;
+                    if (!dup && fits) {
+                        side = other;
+                        ++stats_.relabels;
+                    }
+                }
+            }
             if (tracks_[side].active && !replace) continue;
             bool taken = false;  // already followed under the other side?
             for (int k = 0; k < 2; ++k)
@@ -925,8 +952,6 @@ private:
             // until it's rejected. With one hand up that happened at every search and made frames late (Minty's log:
             // ~90 hitches per 10 s). Depth is what's uncertain, not direction from the camera that found it, so a find
             // lying along a camera's line of sight to a hand we follow is that hand.
-            std::vector<SourceCamera> wc = world_cams(job->world_from_head);
-            Vec3 fc = center_of(mp);
             for (int k = 0; k < 2 && !taken; ++k) {
                 if (!tracks_[k].active || (k == side && replace)) continue;
                 if (same_spot(fc, center_of(tracks_[k].mp), wc)) {
@@ -1005,7 +1030,15 @@ private:
             }
         }
         if (!job->search && job->checks.empty() && job->measures.empty()) return;
-        if (job->search) last_search_ = now;
+        if (job->search) {
+            last_search_ = now;
+            for (int side = 0; side < 2; ++side) {
+                const Track& t = tracks_[side];
+                if (!t.active || t.frames == 0 || t.doubt >= doubt_frames_ || check_failing(t)) continue;
+                auto mh = to_head(t.mp);
+                job->in.ignore_hands.push_back((mh[0] + mh[9]) * 0.5f);
+            }
+        }
         job->in.head = in.head;
         job->in.head_valid = in.head_valid;
         job->world_from_head = world_from_head_;
@@ -1098,6 +1131,7 @@ private:
                 lost_pos_[side] = center_of(tracks_[side].mp);
                 lost_at_[side] = Clock::now();
                 lost_valid_[side] = true;
+                last_seed_ = lost_at_[side];  // search rapidly right after losing a tracked hand
             }
         }
         tracks_[side].active = false;
