@@ -43,6 +43,7 @@ struct Cam {
     MetaDetector::Feed feed;
     Track tracks[2];
     int turn = 0;
+    std::array<int, 4> turn_order{0, 1, 2, 3};  // head-up first, then +/-90 deg, then upside-down
     uint64_t frames = 0;
     // stats since the last log line
     double detect_ms = 0, landmark_ms = 0;
@@ -76,6 +77,7 @@ public:
         min_presence_ = static_cast<float>(cfg.get_double("mediapipe_min_presence", 0.5));
         keep_presence_ = static_cast<float>(cfg.get_double("mediapipe_keep_presence", 0.4));
         detect_every_ = std::max(1, cfg.get_int("mediapipe_detect_every_n_when_tracking", 3));
+        stateless_ = cfg.get_bool("mediapipe_stateless_finder", false);
         idle_after_s_ = cfg.get_double("idle_search_after_s", 5);
         idle_search_ms_ = cfg.get_double("idle_search_ms", 200);
         std::string only = cfg.get_string("mediapipe_cameras", "all");
@@ -116,6 +118,18 @@ public:
             cam->kb4 = c.kb4;
             cam->head_from_camera = c.head_from_camera;
             cam->search = search == "all" || search.find(c.name) != std::string::npos;
+            // Prioritize quarter-turns matching HMD-up in this camera's image (detector -v maps to (+sin, -cos)).
+            {
+                Vec3 up_cam = rotate(inverse(c.head_from_camera).orientation, {0, 1, 0});
+                std::array<std::pair<float, int>, 4> scored = {{
+                    {-up_cam.y, 0},
+                    {up_cam.x, 1},
+                    {up_cam.y, 2},
+                    {-up_cam.x, 3},
+                }};
+                std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                for (int t = 0; t < 4; ++t) cam->turn_order[t] = scored[t].second;
+            }
             if (!cam->models.load(dir, lite, threads, error)) {
                 error += " (models are installed into " + dir + ")";
                 return false;
@@ -151,6 +165,12 @@ public:
     }
 
     BackendOutput process(const BackendInput& in) override {
+        // When used purely as UmeTrack's sparse new-hand finder, clear stale per-camera tracks so
+        // every search pass starts with both slots free and never wastes landmarks on old boxes.
+        if (stateless_) {
+            for (auto& c : cams_) c->tracks[0].active = c->tracks[1].active = false;
+            last_seen_ns_[0] = last_seen_ns_[1] = 0;
+        }
         // The palm detector is the expensive part (~30 ms on the Frame): give it to at most a few cameras per frame,
         // in turn, and only to cameras that aren't already following two hands.
         std::vector<bool> may_detect(cams_.size(), false);
@@ -230,7 +250,9 @@ public:
             Image img{f->data, f->width, f->height, f->stride};
             std::vector<CameraHand>* out = &per_cam[k];
             bool detect = may_detect[k];
-            jobs.push_back(std::async(std::launch::async, [this, cam, img, out, detect] { run_camera(*cam, img, detect, *out); }));
+            jobs.push_back(std::async(std::launch::async, [this, cam, img, out, detect, &ignore = in.ignore_hands] {
+                run_camera(*cam, img, detect, ignore, *out);
+            }));
         }
         for (auto& j : jobs) j.get();
         std::vector<CameraHand> views;
@@ -257,7 +279,7 @@ public:
             seen[side] = true;
             o.hands[side] = to_openxr(h, ts);
             last_hands_.push_back(h);
-            if (!meta_direct_) seed_other_cameras(h, in);
+            if (!meta_direct_ && !stateless_) seed_other_cameras(h, in);
         }
         (void)seen;
         report(in);
@@ -265,6 +287,7 @@ public:
     }
 
     bool idle() const override {
+        if (stateless_) return true;
         for (auto& c : cams_)
             if (c->tracks[0].active || c->tracks[1].active) return false;
         return true;
@@ -306,10 +329,12 @@ private:
     }
 
     // Reject fused hands that can't be real: behind the face, out of reach, or the wrong size.
+    // Check wrist-to-middle-knuckle (rigid palm bone) instead of wrist-to-fingertip minimum so tight fists stay valid.
     static bool plausible(const Hand3D& h) {
         Vec3 w = h.joints[0];
+        float palm = distance(w, h.joints[9]);
         float span = distance(w, h.joints[12]);  // wrist to middle fingertip
-        return w.z < 0.10f && length(w) < 1.1f && span > 0.06f && span < 0.30f;
+        return w.z < 0.18f && length(w) < 1.1f && palm > 0.045f && palm < 0.16f && span < 0.30f;
     }
 
     // Meta's false-positive memory, per camera: a find in nearly the same place and size as one the landmark model
@@ -336,7 +361,8 @@ private:
         cam.false_finds.push_back({r, head_pos_, Clock::now()});
     }
 
-    void run_camera(Cam& cam, const Image& img, bool may_detect, std::vector<CameraHand>& out) {
+    void run_camera(Cam& cam, const Image& img, bool may_detect, const std::vector<Vec3>& ignore_hands,
+                    std::vector<CameraHand>& out) {
         ++cam.frames;
         int active = 0;
         // Follow hands from last frame's landmarks (both crops at once when there are two).
@@ -372,9 +398,21 @@ private:
                                : may_detect && active < 2 && (active == 0 || cam.frames % detect_every_ == 0);
         std::vector<HandLandmarks> guesses;  // direct mode: Meta's finds, not followed here
         if (look) {
+            std::vector<std::array<float, 2>> ignored_px;
+            if (!ignore_hands.empty()) {
+                Pose cam_from_head = inverse(cam.head_from_camera);
+                for (const Vec3& hp : ignore_hands) {
+                    Vec3 pc = transform(cam_from_head, hp);
+                    double iu = 0, iv = 0;
+                    if (pc.z > 0.05f && cam.kb4.project(pc, iu, iv) && iu >= -64 && iv >= -64 && iu <= img.width + 64 &&
+                        iv <= img.height + 64)
+                        ignored_px.push_back({static_cast<float>(iu), static_cast<float>(iv)});
+                }
+            }
+            const int qt = cam.turn_order[cam.turn % 4];
             std::vector<HandRect> finds;
             if (!cam.meta.loaded() || !meta_only_) {
-                for (const Palm& p : cam.models.detect_palms(img, cam.turn, min_palm_)) finds.push_back(rect_from_palm(p));
+                for (const Palm& p : cam.models.detect_palms(img, qt, min_palm_)) finds.push_back(rect_from_palm(p));
                 cam.detect_ms += cam.models.last_detect_ms;
             }
             if (cam.meta.loaded()) {
@@ -395,15 +433,20 @@ private:
             }
             cam.turn = (cam.turn + 1) % 4;
             ++cam.detect_runs;
+            int checked = 0;
+            constexpr int kMaxPalmChecks = 4;
             for (const HandRect& r : finds) {
                 Track* slot = !cam.tracks[0].active ? &cam.tracks[0] : (!cam.tracks[1].active ? &cam.tracks[1] : nullptr);
-                if (!slot) break;
+                if (!slot || checked >= kMaxPalmChecks) break;
                 bool known = false;  // already followed?
                 for (const Track& t : cam.tracks)
                     if (t.active && std::hypot(t.rect.cx - r.cx, t.rect.cy - r.cy) < 0.5f * std::max(t.rect.size, r.size) * 0.5f)
                         known = true;
+                for (const auto& ip : ignored_px)
+                    if (std::hypot(r.cx - ip[0], r.cy - ip[1]) < 0.30f * r.size) known = true;
                 if (known) continue;
                 if (remembered_false(cam, r)) continue;
+                ++checked;
                 HandLandmarks lm = cam.models.landmarks(img, r);
                 cam.landmark_ms += cam.models.last_landmark_ms;
                 ++cam.landmark_runs;
@@ -527,7 +570,7 @@ private:
     std::vector<std::unique_ptr<Cam>> cams_;
     std::vector<Hand3D> last_hands_;
     float min_palm_ = 0.25f, min_presence_ = 0.5f, keep_presence_ = 0.4f, min_meta_ = 0.6f;
-    bool meta_only_ = false, meta_direct_ = false;
+    bool meta_only_ = false, meta_direct_ = false, stateless_ = false;
     int detect_every_ = 3;
     double idle_after_s_ = 5, idle_search_ms_ = 200;
     Clock::time_point last_hand_ = Clock::now(), last_idle_search_{};
