@@ -1190,12 +1190,14 @@ int main(int argc, char **argv) {
     holdK.holdS = std::clamp(std::atof(handcut::Setting("HANDS_VIEW_HOLD", "3").c_str()), 0.0, 30.0);
     holdK.leadMs = std::clamp(std::atof(handcut::Setting("HANDS_VIEW_LEAD", "15").c_str()), 0.0, 50.0);
     if (smooth) hands.SetPrediction(false, 0);   // ClockSide interpolates capture-time poses directly
-    vr::ETrackedPropertyError propErr = vr::TrackedProp_Success;
-    float displayHz = vr::VRSystem()->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd,
-                                                                    vr::Prop_DisplayFrequency_Float, &propErr);
-    if (propErr != vr::TrackedProp_Success || !std::isfinite(displayHz) || displayHz < 60.0f || displayHz > 144.0f)
-        displayHz = 90.0f;
-    const int busyUs = std::max(5000, int(std::lround(1e6 / displayHz)));
+    auto queryDisplayHz = []() {
+        vr::ETrackedPropertyError propErr = vr::TrackedProp_Success;
+        const float hz = vr::VRSystem()->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd,
+                                                                       vr::Prop_DisplayFrequency_Float, &propErr);
+        return (propErr == vr::TrackedProp_Success && std::isfinite(hz) && hz >= 60.0f && hz <= 144.0f) ? hz : 90.0f;
+    };
+    float displayHz = queryDisplayHz();
+    int busyUs = std::max(5000, int(std::lround(1e6 / displayHz)));
     handmesh::Mesh mesh;
     handskin::Bones bones;
     handrobot::Bones robot;
@@ -1296,6 +1298,12 @@ int main(int argc, char **argv) {
             vr::EVRSettingsError se;
             const bool v = vr::VRSettings()->GetBool("camera", "enableConstructRoomView", &se);
             constructRoomView = se == vr::VRSettingsError_None ? v : true;
+            const float hz = queryDisplayHz();
+            const int us = std::max(5000, int(std::lround(1e6 / hz)));
+            if (us != busyUs) {
+                displayHz = hz, busyUs = us;
+                std::printf("ft-handview: display %.0f Hz\n", displayHz);
+            }
         }
         const bool roomOn = room.Update(now, scene, constructRoomView);
 
