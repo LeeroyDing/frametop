@@ -365,7 +365,7 @@ private:
                 ctl_[0] = lc[0];
                 ctl_[1] = lc[1];
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         if (sys) {
             vr::VR_Shutdown();
