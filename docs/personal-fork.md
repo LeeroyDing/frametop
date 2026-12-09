@@ -1,0 +1,73 @@
+# Personal fork: UmeFrame NPU hands, Mac builds, and small fixes
+
+The `personal` branch is based on upstream `experimental` tag `v0.4.2-exp.5` (`6129159e`). Upstream remains [Frametop/frametop](https://github.com/Frametop/frametop); this fork is [LeeroyDing/frametop, branch `personal`](https://github.com/LeeroyDing/frametop/tree/personal).
+
+Features this fork used to carry that upstream now maintains (dropped from the fork diff):
+
+- Visible recenter countdown, geometry-only reset, and controls guide ([PR #67](https://github.com/Frametop/frametop/pull/67))
+- KWin 6.6 nested output scaling and layout-scale preservation ([PR #86](https://github.com/Frametop/frametop/pull/86))
+- Apple High Performance Screen Sharing backend (`ft-appless`, `ft-apple-vdisplay.swift`, `kb_layout`, `keymap`, 32:9 ultra-wide, H.264 bottom-row crop, and sleep/wake auto-reconnect; [PR #109](https://github.com/Frametop/frametop/pull/109))
+- Per-route `direct`/`network` stream settings and automatic direct switchover, including the Remote Displays UI ([PR #112](https://github.com/Frametop/frametop/pull/112))
+- Local hand profile with confirmed-click pinch learning and second-wearer guard ([PR #113](https://github.com/Frametop/frametop/pull/113)). Upstream made it opt-in: set `HANDS_PROFILE=1` in `~/.config/frametop.conf` to keep using it.
+- 4096-bit RFC 5054 prime in Apple SRP sign-in ([PR #114](https://github.com/Frametop/frametop/pull/114))
+- Stopping `camd` and `hands` around the `XRService` restart in `handsrate.py` ([PR #115](https://github.com/Frametop/frametop/pull/115))
+- Out-of-step upper-camera watcher and in-view headset notice (replaced by upstream's native `hands/camsync.py`, `hands/ft-camwatch`, `screens/vrnotice.cpp`, and Settings Camera Sync row in `v0.4.2-exp.5`; supersedes [PR #118](https://github.com/Frametop/frametop/pull/118))
+- `fh_hands_v3_t` `FH_HEAD_VALID` capture-time HMD pose and HMD history slerp in `ft-handview` and `ft-pointer` ([PR #131](https://github.com/Frametop/frametop/pull/131)), plus upstream's display-rate vsync-aligned `ft-handview` (`screens/handtiming.h`)
+- Opt-in `ft-handspcvr` Steam Link PCVR UDP hand streamer (`hands/pcvr/`; [PR #134](https://github.com/Frametop/frametop/pull/134))
+
+## Carried fork features
+
+### Experimental UmeFrame backend and Hexagon HMX NPU offload (`leeroy-exp`)
+
+Proposed upstream as reference [PR #135](https://github.com/Frametop/frametop/pull/135).
+
+- `hands/umeframe/` (`ft-hands-ume`, selected via `HANDS_MODEL=leeroy-exp`), backed by `npu/app/npud/ume_serve.py` (`ft-npud-ume.service`, `npu/ume-npu.sh`) offloading UmeTrack Stages 0 to 3 onto the Hexagon v75 HMX DSP with C++ ONNX Runtime Stage 4 INT8, 500 Hz HMD pose polling, parallel stateless second-hand detection, and optional `HANDS_VR_GAMES` (`driver_fht`).
+- Note: disable `HANDS_VR_GAMES=0` when testing upstream's `hands/pcvr/ft-handspcvr` (`HANDS_PCVR=1`) so only one daemon streams UDP 27870 packets to the PC.
+
+### Small reliability fixes
+
+- **Cached tool root (`screens/vr.cpp`):** `ft-screens` resolves its repo root once in `ft_vr_init` instead of calling `realpath("/proc/self/exe")` on every `ft-layout` launch, so `scripts/fast-install --no-restart` does not break reset/scale commands. Proposed upstream as [PR #119](https://github.com/Frametop/frametop/pull/119).
+- **Late remote displays go where the screens were arranged from (`layout/ft_layout.py`, `layout/ft_remoteaway.py`):** `arranged_anchor()` places a remote display that starts after the screens were arranged (`remote add`, `remote connect`, a PC back from `remote away`) from `ft_arrangedfrom.asked()`, the frame a save counts in, so it lands in its slot whichever way you look as it connects. With nothing arranged it falls back to `remote_anchor()`. Proposed upstream as [PR #120](https://github.com/Frametop/frametop/pull/120).
+- **Lazy Susan carries panel origins (`screens/recentre.h`, `screens/vr.cpp`):** `UpdateSpin()` rotates each placed panel's `s.from` with `recentre::TurnAbout` / `SpunFrom` instead of calling `PlacedFromHere()` at spin completion, so spinning while leaning or after a standing reset does not bake an off-centre offset and skew into subsequent `Reset Layout` recentres.
+
+### Build on a Mac: `fast-install prebuild` and `--prebuilt`
+
+Proposed upstream as [PR #121](https://github.com/Frametop/frametop/pull/121).
+
+An Apple Silicon Mac is arm64 like the Frame, so the release's own image runs natively in Docker or Podman there, with no emulation and no cross-compiler. `scripts/fast-install prebuild` builds the components a commit changes since the image's commit, inside that image. It mounts the stage at the Frame's own path (`/home/steamos/.cache/frametop-fast/src`), so the build paths inside the programs match the Frame's. It writes the programs and a `manifest.json` (the release commit, each component's fast-install inputs hash, and each file's SHA-256). On the Frame, `fast-install --prebuilt=DIR` installs those programs instead of building. It refuses unless the release commit matches, every component it needs was built from the same sources, and every file is unchanged.
+
+```sh
+# Mac, once per release: load the image from that release's Frametop.zip
+gh release download v0.4.2-exp.5 -R Frametop/frametop -p Frametop.zip -p SHA256SUMS
+shasum -a 256 -c --ignore-missing SHA256SUMS && unzip Frametop.zip Frametop/frametop-image.tar
+docker load -i Frametop/frametop-image.tar
+docker tag localhost/frametop:local localhost/frametop:0.4.2-exp.5
+
+# Mac, per commit: build, and run the test gate in the same image
+scripts/fast-install prebuild HEAD --image=localhost/frametop:0.4.2-exp.5   # -> build/prebuilt-<commit>
+# (ft dev test, but with TMPDIR=/tmp: Docker Desktop's file sharing can't hold the Unix sockets
+# testbench's tests would otherwise make under the mounted build/ folder)
+docker run --rm -v "$PWD":/src/frametop -w /src/frametop --sysctl net.unix.max_dgram_qlen=512 \
+  -e TMPDIR=/tmp localhost/frametop:0.4.2-exp.5 just test
+
+# Frame: push the commit, copy the folder whole, then install that commit without building
+rsync -a --delete build/prebuilt-<commit>/ frame:.cache/frametop-prebuilt/
+ssh frame 'cd ~/dev/frametop && git fetch origin && git checkout -B personal origin/personal && scripts/fast-install --prebuilt=$HOME/.cache/frametop-prebuilt --no-restart'
+```
+
+The Mac keeps its stage and build caches in `~/.cache/frametop-prebuild/home` and its build logs beside that folder. A new release needs its own image, and the same commit needs prebuilding again against it.
+
+## Verify changes
+
+Run offline checks inside the release container (`just test`) or selectively:
+
+```sh
+python3 -m unittest discover -s layout/tests -v
+python3 -m unittest scripts/tests/test_fast_install.py -v
+python3 -m unittest npu/tests/test_ume_npu.py hands/tests/test_handsvrgames.py -v
+git diff --check
+```
+
+## Keep the fork up to date
+
+Preserve the previous `personal` tip as a backup branch before rebasing onto a newer upstream release. Retire local commits whenever upstream adopts equivalent behavior, rerun the container tests, install the new upstream release, and apply `personal` with `scripts/fast-install`.
