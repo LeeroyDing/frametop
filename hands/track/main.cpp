@@ -1369,7 +1369,7 @@ int main(int argc, char **argv) {
                         100 * (cpu1 - cpu0) / dt);
             tracker.skeleton().fits = 0, tracker.skeleton().us_total = 0;
             if (npu)
-                std::printf("        npu %s: %d landmark calls, %d on the CPU, %d requests (%s), %d failures%s%s\n",
+                std::printf("        npu %s: %d legacy landmark calls, %d on the CPU, %d requests (%s), %d failures%s%s\n",
                             npu_session->connected() ? "connected" : "not connected", s.npu_calls, s.npu_fallbacks,
                             npu->times.requests, npu->times.summary().c_str(), npu_session->failures,
                             npu_session->last_error().empty() ? "" : "; last: ", npu_session->last_error().c_str());
