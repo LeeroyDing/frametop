@@ -1,6 +1,6 @@
 # Personal fork: Mac builds and small fixes
 
-The `personal` branch is based on upstream `experimental` tag `v0.4.2-exp.16` (`62fa96a5`). Upstream remains [Frametop/frametop](https://github.com/Frametop/frametop); this fork is [LeeroyDing/frametop, branch `personal`](https://github.com/LeeroyDing/frametop/tree/personal).
+The `personal` branch is based on upstream release tag `v0.4.3` (`072839e8`). Upstream remains [Frametop/frametop](https://github.com/Frametop/frametop); this fork is [LeeroyDing/frametop, branch `personal`](https://github.com/LeeroyDing/frametop/tree/personal).
 
 Features this fork used to carry that upstream now maintains or that have been retired (dropped from the fork diff):
 
@@ -32,17 +32,17 @@ An Apple Silicon Mac is arm64 like the Frame, so the release's own image runs na
 
 ```sh
 # Mac, once per release: load the image from that release's Frametop.zip
-gh release download v0.4.2-exp.16 -R Frametop/frametop -p Frametop.zip -p SHA256SUMS
+gh release download v0.4.3 -R Frametop/frametop -p Frametop.zip -p SHA256SUMS
 shasum -a 256 -c --ignore-missing SHA256SUMS && unzip Frametop.zip Frametop/frametop-image.tar
 docker load -i Frametop/frametop-image.tar
-docker tag localhost/frametop:local localhost/frametop:0.4.2-exp.16
+docker tag localhost/frametop:local localhost/frametop:0.4.3
 
 # Mac, per commit: build, and run the test gate in the same image
-scripts/fast-install prebuild HEAD --image=localhost/frametop:0.4.2-exp.16   # -> build/prebuilt-<commit>
+scripts/fast-install prebuild HEAD --image=localhost/frametop:0.4.3   # -> build/prebuilt-<commit>
 # (ft dev test, but with TMPDIR=/tmp: Docker Desktop's file sharing can't hold the Unix sockets
 # testbench's tests would otherwise make under the mounted build/ folder)
 docker run --rm -v "$PWD":/src/frametop -w /src/frametop --sysctl net.unix.max_dgram_qlen=512 \
-  -e TMPDIR=/tmp localhost/frametop:0.4.2-exp.16 just test
+  -e TMPDIR=/tmp localhost/frametop:0.4.3 just test
 
 # Frame: push the commit, copy the folder whole, then install that commit without building
 rsync -a --delete build/prebuilt-<commit>/ frame:.cache/frametop-prebuilt/
